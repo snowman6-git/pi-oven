@@ -141,6 +141,9 @@
     line-height: 1.5;
     color: var(--ink);
     overflow-wrap: anywhere;
+    max-height: 9em;
+    overflow: auto;
+    overscroll-behavior: contain;
   }
   .now {
     margin: 0;

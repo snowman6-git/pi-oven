@@ -462,6 +462,9 @@
   .sabody {
     min-width: 0;
     font-size: 14px;
+    max-height: min(420px, 55dvh);
+    overflow: auto;
+    overscroll-behavior: contain;
   }
   .tdot {
     flex: none;
@@ -530,6 +533,7 @@
     overflow-wrap: anywhere;
     max-height: 340px;
     overflow: auto;
+    overscroll-behavior: contain;
   }
   .faint {
     color: var(--ink-3);
@@ -557,6 +561,7 @@
     border-radius: 6px;
     max-height: 360px;
     overflow: auto;
+    overscroll-behavior: contain;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     font-size: 12.5px;

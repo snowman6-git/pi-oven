@@ -195,8 +195,9 @@
     margin-left: auto;
   }
   .list {
-    max-height: min(320px, 45vh);
+    max-height: min(320px, 38dvh);
     overflow: auto;
+    overscroll-behavior: contain;
   }
   .row {
     padding: 12px 14px;

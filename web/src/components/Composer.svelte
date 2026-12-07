@@ -375,6 +375,7 @@
     /* four whole lines, then it scrolls (never a line cut in half) */
     max-height: calc(4 * 20px + 3 * 2px);
     overflow-y: auto;
+    overscroll-behavior: contain;
     scrollbar-width: none;
   }
   .queue ul::-webkit-scrollbar {
@@ -576,8 +577,9 @@
     padding: 0;
     border-bottom: 1px solid var(--rule);
     border-radius: calc(var(--box-r) - 1px) calc(var(--box-r) - 1px) 0 0;
-    max-height: 300px;
+    max-height: min(300px, 40dvh);
     overflow: auto;
+    overscroll-behavior: contain;
   }
   .slash button {
     width: 100%;

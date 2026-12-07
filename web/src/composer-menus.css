@@ -15,9 +15,10 @@
   bottom: var(--cx-bottom, 0);
   /* its own height, even when a long message has made the box taller: the box then shrinks into the menu (and is
      hidden behind it while it is open, see Composer's .veiled) */
-  max-height: min(420px, 60vh);
+  max-height: min(420px, 55dvh);
   box-sizing: border-box;
   overflow: auto;
+  overscroll-behavior: contain;
   z-index: 20;
   padding: 8px;
   background: var(--raised);

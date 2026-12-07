@@ -84,6 +84,7 @@
     overflow-wrap: anywhere;
     max-height: 220px;
     overflow: auto;
+    overscroll-behavior: contain;
     /* Words rise from 0.75em below their line; this keeps that travel inside the box so the
        scrollable height does not swell and collapse with every word. */
     padding-bottom: 1em;

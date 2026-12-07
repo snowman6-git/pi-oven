@@ -205,6 +205,7 @@
     overflow-wrap: anywhere;
     max-height: 420px;
     overflow: auto;
+    overscroll-behavior: contain;
     font-size: 12.5px;
     line-height: 1.55;
   }

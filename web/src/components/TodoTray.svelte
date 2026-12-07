@@ -219,8 +219,9 @@
     padding: 6px 8px 8px;
     display: grid;
     gap: 1px;
-    max-height: min(40dvh, 320px);
+    max-height: min(35dvh, 320px);
     overflow-y: auto;
+    overscroll-behavior: contain;
     scrollbar-width: none;
   }
   ul::-webkit-scrollbar {
