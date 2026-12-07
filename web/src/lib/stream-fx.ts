@@ -11,6 +11,12 @@ export class Reveal {
   #births: number[] = [];
   started = false;
 
+  /** Mark `len` existing characters as already revealed (so switching to a mid-stream file only animates new tokens). */
+  seed(len: number) {
+    while (this.#births.length < len) this.#births.push(0);
+    this.#births.length = len;
+  }
+
   /**
    * Plain text (thinking). Words older than the effect are one untouched string; only the tail
    * that is still animating becomes spans, so the cost does not grow with the length of the text.
@@ -71,6 +77,7 @@ export class Reveal {
       }
       if (fresh) node.replaceWith(frag);
     }
+    this.#births.length = offset;
     return tpl.innerHTML;
   }
 }

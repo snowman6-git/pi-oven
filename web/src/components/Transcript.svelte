@@ -1,6 +1,6 @@
 <script lang="ts">
   import { t } from '../lib/i18n.svelte';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import type { Chat } from '../lib/chat.svelte';
   import { S } from '../lib/strings';
   import { baseName, tildePath } from '../lib/util';
@@ -14,7 +14,7 @@
 
   let scroller: HTMLElement;
   let inner: HTMLElement;
-  let stick = $state(true);
+  let stick = $state(untrack(() => chat.scrollStick));
 
   // Index of each user message among user messages only, used to address pi's fork entries.
   // Counted from the start of the session, also when its older part is not loaded.
@@ -23,14 +23,14 @@
     return chat.items.map((it) => (it.kind === 'user' ? n++ : -1));
   });
 
-  // For each item: the user message its turn began with, and whether it is the last thing in that turn
+  // For each item: the user message its turn began with, whether it had images, and whether it is the last thing in that turn
   // (that is where the actions for the whole answer go: copy, regenerate).
   const turns = $derived.by(() => {
-    let u = -1, n = chat.userBase;
+    let u = -1, n = chat.userBase, uImgs = false;
     return chat.items.map((it, i) => {
-      if (it.kind === 'user') u = n++;
+      if (it.kind === 'user') { u = n++; uImgs = it.images.length > 0; }
       const next = chat.items[i + 1];
-      return { user: u, end: !next || next.kind === 'user' };
+      return { user: u, end: !next || next.kind === 'user', hasImages: uImgs };
     });
   });
 
@@ -149,7 +149,12 @@
     });
     ro.observe(inner);
     ro.observe(scroller);
-    toBottom();
+    if (!stick && chat.scrollTop != null) {
+      scroller.scrollTop = chat.scrollTop;
+      settle();
+    } else {
+      toBottom();
+    }
     // passive: the browser must not wait on these before it scrolls
     const on = (type: string, f: (e: any) => void) => scroller.addEventListener(type, f, { passive: true });
     on('touchstart', (e: TouchEvent) => {
@@ -192,6 +197,8 @@
     window.addEventListener('pointercancel', up);
     on(SHOW, () => (stick = false));
     return () => {
+      chat.scrollTop = scroller.scrollTop;
+      chat.scrollStick = stick;
       ro.disconnect();
       clearTimeout(resume);
       window.removeEventListener('keydown', key);

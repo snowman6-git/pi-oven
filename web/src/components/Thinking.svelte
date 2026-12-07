@@ -12,10 +12,15 @@
   let html = $state('');
   let frame = 0;
   $effect(() => {
-    const t = showcase.text(text);
-    const fx = settings.fx;
+    void text;
+    void settings.fx;
+    void showcase.on;
     if (live) reveal.started = true;
-    const render = () => (html = fx !== 'none' && reveal.started ? reveal.applyText(t) : escapeHtml(t));
+    const render = () => {
+      const t = showcase.text(text);
+      const fx = settings.fx;
+      html = fx !== 'none' && reveal.started ? reveal.applyText(t) : escapeHtml(t);
+    };
     if (!live) {
       if (frame) { cancelAnimationFrame(frame); frame = 0; }
       render();

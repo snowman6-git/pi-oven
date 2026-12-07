@@ -220,7 +220,7 @@
     }
   }
   .chip.manual {
-    color: var(--heat);
+    color: var(--accent);
   }
   .chip.ring {
     padding: 0 6px;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { t } from '../lib/i18n.svelte';
   import { api } from '../lib/api';
   import { app } from '../lib/app.svelte';
@@ -31,10 +32,10 @@
   }
 
   $effect(() => {
-    dlg.showModal();
+    if (dlg && !dlg.open) dlg.showModal();
     // Typing a path is optional; don't pop the on-screen keyboard just because the dialog opened.
     (document.activeElement as HTMLElement | null)?.blur();
-    void go(app.moveTarget?.cwd ?? app.chats.find((c) => c.runtime.id === app.currentId)?.runtime.cwd);
+    untrack(() => void go(app.moveTarget?.cwd ?? app.chats.find((c) => c.runtime.id === app.currentId)?.runtime.cwd));
   });
 
   function startNew() {
@@ -59,8 +60,13 @@
     app.folderPicker = false;
     app.moveTarget = null;
   }
-  function start() {
+  async function start() {
     if (!listing) return;
+    const typed = manual.trim();
+    if (typed && typed !== listing.path) {
+      await go(typed);
+      if (error || !listing) return;
+    }
     const move = app.moveTarget;
     if (move) void app.moveSession(move, listing.path);
     else void app.openFolder(listing.path);

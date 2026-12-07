@@ -20,6 +20,15 @@
   const widgets = $derived(Object.entries(chat.widgets));
   const tab = $derived(app.inspectorTab);
   const changed = $derived(chat.live.history.length);
+  // Mount FilesTab lazily on first visit, then keep it alive across tab switches so expanded folders & scroll stay put.
+  let filesMounted = $state(false);
+  $effect(() => { if (tab === 'files') filesMounted = true; });
+  const USAGE_KEY = 'pi-oven.inspector-usage-open';
+  let usageOpen = $state((() => { try { return localStorage.getItem(USAGE_KEY) === '1'; } catch { return false; } })());
+  function toggleUsage() {
+    usageOpen = !usageOpen;
+    try { localStorage.setItem(USAGE_KEY, usageOpen ? '1' : '0'); } catch { /* private mode */ }
+  }
   const tabs = $derived([
     { id: 'info', n: 0 },
     { id: 'files', n: changed },
@@ -52,10 +61,15 @@
     {/if}
   </div>
 
-  <div class="pane" class:fill={tab === 'files'} id="ipane" role="tabpanel" aria-labelledby="itab-{tab}">
-  {#if tab === 'files'}
-    <FilesTab {chat} />
-  {:else if tab === 'git'}
+  {#if filesMounted}
+    <div class="pane fill" hidden={tab !== 'files'} role="tabpanel" aria-labelledby="itab-files">
+      <FilesTab {chat} />
+    </div>
+  {/if}
+
+  {#if tab !== 'files'}
+  <div class="pane" id="ipane" role="tabpanel" aria-labelledby="itab-{tab}">
+  {#if tab === 'git'}
     <GitTab {chat} />
   {:else if tab === 'point'}
     <PointTab {chat} />
@@ -78,16 +92,23 @@
   <SubagentInfo {chat} />
 
   {#if chat.stats?.tokens}
-    <section>
-      <h3>{t('inspector.usage')}</h3>
-      <dl>
-        <dt>{t('inspector.tokIn')}</dt><dd>{chat.stats.tokens.input.toLocaleString()}</dd>
-        <dt>{t('inspector.tokOut')}</dt><dd>{chat.stats.tokens.output.toLocaleString()}</dd>
-        <dt>{t('inspector.cacheRead')}</dt><dd>{chat.stats.tokens.cacheRead.toLocaleString()}</dd>
-        <dt>{S.cost}</dt><dd>${(chat.stats.cost ?? 0).toFixed((chat.stats.cost ?? 0) < 1 ? 3 : 2)}</dd>
-        <dt>{t('inspector.reqRes')}</dt><dd>{chat.stats.userMessages} / {chat.stats.assistantMessages}</dd>
-        <dt>{t('inspector.toolCalls')}</dt><dd>{chat.stats.toolCalls}</dd>
-      </dl>
+    {@const totalTok = chat.stats.tokens.input + chat.stats.tokens.output + chat.stats.tokens.cacheRead}
+    <section class="usage-card">
+      <button class="usage-head" type="button" aria-expanded={usageOpen} onclick={toggleUsage}>
+        <Icon name={usageOpen ? 'down' : 'right'} size={14} />
+        <span class="utitle">{t('inspector.usage')}</span>
+        <span class="usum mono">{compactNumber(totalTok)} · ${(chat.stats.cost ?? 0).toFixed((chat.stats.cost ?? 0) < 1 ? 3 : 2)}</span>
+      </button>
+      {#if usageOpen}
+        <dl>
+          <dt>{t('inspector.tokIn')}</dt><dd>{chat.stats.tokens.input.toLocaleString()}</dd>
+          <dt>{t('inspector.tokOut')}</dt><dd>{chat.stats.tokens.output.toLocaleString()}</dd>
+          <dt>{t('inspector.cacheRead')}</dt><dd>{chat.stats.tokens.cacheRead.toLocaleString()}</dd>
+          <dt>{S.cost}</dt><dd>${(chat.stats.cost ?? 0).toFixed((chat.stats.cost ?? 0) < 1 ? 3 : 2)}</dd>
+          <dt>{t('inspector.reqRes')}</dt><dd>{chat.stats.userMessages} / {chat.stats.assistantMessages}</dd>
+          <dt>{t('inspector.toolCalls')}</dt><dd>{chat.stats.toolCalls}</dd>
+        </dl>
+      {/if}
     </section>
   {/if}
 
@@ -110,6 +131,7 @@
   </section>
   {/if}
   </div>
+  {/if}
 </aside>
 
 <style>
@@ -142,7 +164,7 @@
   }
   .tabs [role='tab'][aria-selected='true'] {
     color: var(--ink);
-    border-bottom-color: var(--heat);
+    border-bottom-color: var(--accent);
   }
   .n {
     margin-left: 5px;
@@ -177,6 +199,40 @@
     overflow: hidden;
     padding: 0;
     gap: 0;
+  }
+  .pane.fill[hidden] {
+    display: none;
+  }
+  .usage-card {
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background: var(--paper);
+    padding: 8px 12px;
+  }
+  .usage-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 650;
+    text-align: left;
+  }
+  .utitle {
+    flex: 1;
+  }
+  .usum {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .usage-card dl {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--rule);
   }
   .busy {
     display: inline-block;

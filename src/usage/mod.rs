@@ -99,6 +99,12 @@ impl Gate {
         now >= self.quiet_until.load(Ordering::Relaxed) && now.saturating_sub(self.last.load(Ordering::Relaxed)) >= gap
     }
 
+    pub fn reset(&self) {
+        self.last.store(0, Ordering::Relaxed);
+        self.quiet_until.store(0, Ordering::Relaxed);
+        self.failures.store(0, Ordering::Relaxed);
+    }
+
     fn note(&self, asked: &Asked, now: u64) {
         match asked {
             Asked::Got(_) | Asked::NoSignIn => {
@@ -140,6 +146,15 @@ pub fn backoff(n: u32) -> u64 {
 }
 
 impl Usage {
+    /// Clear the rate-limit gate for `provider` (e.g. after switching accounts) so the new account can be polled immediately.
+    pub fn reset_gate(&self, provider: &str) {
+        match provider {
+            chatgpt::PROVIDER => self.chatgpt.reset(),
+            claude::PROVIDER => self.claude.reset(),
+            _ => {}
+        }
+    }
+
     /// Ask the providers that may be asked now (only `provider`, when given) and store the answers. True when fresh
     /// numbers came in. A provider without a sign-in is a quiet no.
     pub async fn poll(&self, pi_bin: &str, limits: &crate::limits::Limits, forced: bool, provider: Option<&str>) -> bool {

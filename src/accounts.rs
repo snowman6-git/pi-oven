@@ -95,8 +95,15 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
     crate::config::atomic_write(path, text.as_bytes(), true).map_err(|e| e.to_string())
 }
 
+fn try_read_store() -> Result<Store, String> {
+    match std::fs::read_to_string(store_path()) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("pi-oven-accounts.json is not valid JSON: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
+        Err(e) => Err(format!("could not read pi-oven-accounts.json: {e}")),
+    }
+}
 fn read_store() -> Store {
-    std::fs::read_to_string(store_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    try_read_store().unwrap_or_default()
 }
 fn save_store(s: &Store) -> Result<(), String> {
     write_private(&store_path(), &serde_json::to_string_pretty(s).map_err(|e| e.to_string())?)
@@ -353,9 +360,17 @@ impl Accounts {
 
     async fn view(&self, pi_bin: &str) -> Value {
         let _one = self.busy.lock().await;
-        let mut store = read_store();
+        let (mut store, writable) = match try_read_store() {
+            Ok(s) => (s, true),
+            Err(e) => {
+                tracing::warn!("{e}");
+                (Store::default(), false)
+            }
+        };
         let current = self.sync(pi_bin, &mut store).await;
-        let _ = save_store(&store);
+        if writable {
+            let _ = save_store(&store);
+        }
         let now = now_ms();
         let providers: Vec<Value> = PROVIDERS
             .iter()
@@ -386,16 +401,21 @@ impl Accounts {
         })
     }
 
-    /// No account of `from` is left: the other provider to hand over to (allowed in Settings, its plan not used up),
-    /// if any. Remembered as a hand-over of `from`, so the failure's other reports are taken as handled.
-    pub fn cross_target(&self, from: &str, limits: &crate::limits::Limits) -> Option<Target> {
+    /// Pure check: whether a cross-provider target is available for `from` without recording a hand-over.
+    pub fn peek_cross_target(&self, from: &str, limits: &crate::limits::Limits) -> Option<Target> {
         let store = read_store();
         if !store.baton_touch.unwrap_or(true) || !store.cross_provider.unwrap_or(false) {
             return None;
         }
         let now = now_ms();
-        let t = pick_target(&store.targets, from, |p| limits.used_up(p, now, 95.0))?;
-        self.batons.lock().unwrap().insert(from.to_owned(), now);
+        pick_target(&store.targets, from, |p| limits.used_up(p, now, 95.0))
+    }
+
+    /// No account of `from` is left: the other provider to hand over to (allowed in Settings, its plan not used up),
+    /// if any. Remembered as a hand-over of `from`, so the failure's other reports are taken as handled.
+    pub fn cross_target(&self, from: &str, limits: &crate::limits::Limits) -> Option<Target> {
+        let t = self.peek_cross_target(from, limits)?;
+        self.batons.lock().unwrap().insert(from.to_owned(), now_ms());
         Some(t)
     }
 
@@ -425,7 +445,7 @@ impl Accounts {
     /// Make `id` the account pi uses.
     pub async fn switch(&self, pi_bin: &str, id: &str, limits: &crate::limits::Limits) -> Result<Account, String> {
         let _one = self.busy.lock().await;
-        let mut store = read_store();
+        let mut store = try_read_store()?;
         let current = self.sync(pi_bin, &mut store).await;
         save_store(&store)?;
         let a = store.accounts.iter().find(|a| a.id == id).ok_or("no such account")?.clone();
@@ -459,7 +479,7 @@ impl Accounts {
 
     async fn remove(&self, pi_bin: &str, id: &str) -> Result<(), String> {
         let _one = self.busy.lock().await;
-        let mut store = read_store();
+        let mut store = try_read_store()?;
         let current = self.sync(pi_bin, &mut store).await;
         if current.values().any(|c| c == id) {
             return Err("the account in use cannot be removed; switch to another first".into());
@@ -477,7 +497,9 @@ impl Accounts {
         if just_switched(&self.batons.lock().unwrap(), provider, now) {
             return Baton::Handled;
         }
-        let mut store = read_store();
+        let Ok(mut store) = try_read_store() else {
+            return Baton::No;
+        };
         if !store.baton_touch.unwrap_or(true) || store.accounts.iter().filter(|a| a.provider == provider).count() < 2 {
             return Baton::No;
         }
@@ -490,7 +512,16 @@ impl Accounts {
         drop(_one);
         self.refresh_others(pi_bin, provider, None).await;
         let _one = self.busy.lock().await;
-        let mut store = read_store();
+        let now = now_ms();
+        if just_switched(&self.batons.lock().unwrap(), provider, now) {
+            return Baton::Handled;
+        }
+        let Ok(mut store) = try_read_store() else {
+            return Baton::No;
+        };
+        if !store.baton_touch.unwrap_or(true) {
+            return Baton::No;
+        }
         let current = self.sync(pi_bin, &mut store).await;
         let Some(cur) = current.get(provider).cloned() else { return Baton::No };
         // when it resets: the error or the numbers; else the latest window close to used up; else an hour
@@ -583,9 +614,14 @@ impl Accounts {
         if !store.baton_touch.unwrap_or(true) {
             return false;
         }
-        let current = self.current.lock().unwrap().get(provider).cloned();
+        if store.accounts.iter().filter(|a| a.provider == provider).count() < 2 {
+            return false;
+        }
+        let Some(current) = self.current.lock().unwrap().get(provider).cloned() else {
+            return false;
+        };
         let others = self.others.lock().unwrap();
-        store.accounts.iter().filter(|a| a.provider == provider && current.as_ref() != Some(&a.id)).any(|a| {
+        store.accounts.iter().filter(|a| a.provider == provider && a.id != current).any(|a| {
             let marked = a.limited_until.is_some_and(|t| t > now);
             let used_up = others.get(&a.id).is_some_and(|(e, _)| e.used_up_until(now, 100.0).is_some());
             !marked && !used_up
@@ -604,9 +640,10 @@ impl Accounts {
         // just started: find out which accounts are in use first
         if self.current.lock().unwrap().is_empty() && read_store().accounts.len() > 1 {
             let _one = self.busy.lock().await;
-            let mut store = read_store();
-            self.sync(pi_bin, &mut store).await;
-            let _ = save_store(&store);
+            if let Ok(mut store) = try_read_store() {
+                self.sync(pi_bin, &mut store).await;
+                let _ = save_store(&store);
+            }
         }
         let now = now_ms();
         let current = self.current.lock().unwrap().clone();
@@ -680,11 +717,12 @@ impl Accounts {
         let cred = read_auth(&dir)[&a.provider].clone();
         // keep the refreshed sign-in, unless the account has been put in use meanwhile (auth.json rules then)
         let _one = self.busy.lock().await;
-        let mut store = read_store();
-        let in_use = self.current.lock().unwrap().get(&a.provider) == Some(&a.id);
-        if let Some(s) = store.accounts.iter_mut().find(|s| s.id == a.id).filter(|_| !in_use && cred.is_object()) {
-            s.cred = cred;
-            let _ = save_store(&store);
+        if let Ok(mut store) = try_read_store() {
+            let in_use = self.current.lock().unwrap().get(&a.provider) == Some(&a.id);
+            if let Some(s) = store.accounts.iter_mut().find(|s| s.id == a.id).filter(|_| !in_use && cred.is_object()) {
+                s.cred = cred;
+                let _ = save_store(&store);
+            }
         }
         Some(token)
     }
@@ -791,9 +829,10 @@ impl Accounts {
                 match who_in(&pi_bin, &provider, Some(&dir)).await {
                     Some((who, cred)) => {
                         let _one = me.busy.lock().await;
-                        let mut store = read_store();
-                        let id = upsert(&mut store, &provider, who, cred);
-                        save_store(&store).map(|_| id)
+                        try_read_store().and_then(|mut store| {
+                            let id = upsert(&mut store, &provider, who, cred);
+                            save_store(&store).map(|_| id)
+                        })
                     }
                     None => Err("signed in, but could not tell whose account it is".to_owned()),
                 }
@@ -922,7 +961,8 @@ pub async fn switch(State(app): State<Arc<AppState>>, Json(req): Json<IdReq>) ->
     match app.runtimes.accounts.switch(&app.pi_bin, &req.id, &app.runtimes.limits).await {
         Ok(a) => {
             app.runtimes.accounts.announce(None, &a);
-            // the plan numbers now belong to another account: ask again
+            // the plan numbers now belong to another account: reset the old account's gate and ask again
+            app.runtimes.usage.reset_gate(&a.provider);
             let _ = app.runtimes.usage.poll(&app.pi_bin, &app.runtimes.limits, true, Some(&a.provider)).await;
             Json(app.runtimes.accounts.view(&app.pi_bin).await).into_response()
         }
@@ -950,24 +990,28 @@ pub async fn set_baton(State(app): State<Arc<AppState>>, Json(req): Json<BatonRe
     let a = &app.runtimes.accounts;
     let r = {
         let _one = a.busy.lock().await;
-        let mut store = read_store();
-        if let Some(on) = req.enabled {
-            store.baton_touch = Some(on);
-        }
-        if let Some(on) = req.cross_provider {
-            store.cross_provider = Some(on);
-        }
-        if let Some(on) = req.return_home {
-            store.return_home = Some(on);
-        }
-        if let Some(t) = req.targets {
-            let ok = |s: &str, n: usize| !s.is_empty() && s.len() <= n && !s.chars().any(char::is_control);
-            if t.len() > 32 || !t.iter().all(|t| ok(&t.provider, 100) && ok(&t.model, 200)) {
-                return fail(StatusCode::BAD_REQUEST, "bad provider list");
+        match try_read_store() {
+            Ok(mut store) => {
+                if let Some(on) = req.enabled {
+                    store.baton_touch = Some(on);
+                }
+                if let Some(on) = req.cross_provider {
+                    store.cross_provider = Some(on);
+                }
+                if let Some(on) = req.return_home {
+                    store.return_home = Some(on);
+                }
+                if let Some(t) = req.targets {
+                    let ok = |s: &str, n: usize| !s.is_empty() && s.len() <= n && !s.chars().any(char::is_control);
+                    if t.len() > 32 || !t.iter().all(|t| ok(&t.provider, 100) && ok(&t.model, 200)) {
+                        return fail(StatusCode::BAD_REQUEST, "bad provider list");
+                    }
+                    store.targets = t;
+                }
+                save_store(&store)
             }
-            store.targets = t;
+            Err(e) => Err(e),
         }
-        save_store(&store)
     };
     match r {
         Ok(()) => Json(a.view(&app.pi_bin).await).into_response(),

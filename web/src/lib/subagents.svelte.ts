@@ -58,6 +58,10 @@ export class Subagents {
 
   constructor(private host: SubagentHost) {}
 
+  get running(): number {
+    return this.runs.filter((r) => r.state === 'running').length;
+  }
+
   /** Chips showing now: going, or just ended. Oldest first. */
   chips: Run[] = $derived.by(() => {
     if (!this.host.enabled()) return [];

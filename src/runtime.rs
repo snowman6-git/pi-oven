@@ -284,6 +284,14 @@ impl Runtime {
         (rx, frame)
     }
 
+    fn clear_mismatched_wait(&self, new_provider: &str) {
+        let mismatch = self.wait_for.lock().unwrap().as_deref().is_some_and(|w| w != new_provider);
+        if mismatch {
+            *self.wait_for.lock().unwrap() = None;
+            self.resume_stop();
+        }
+    }
+
     /// A page picked a model: the session is on it from now (Baton Touch's way back leaves the person's choice alone).
     /// pi answered a `set_model`: only a switch it made is remembered, and only then is the model's level given.
     fn model_answered(&self, ok: bool) {
@@ -291,6 +299,9 @@ impl Runtime {
         if !ok {
             return;
         }
+        *self.last_model.lock().unwrap() = Some((w.provider.clone(), w.model.clone()));
+        *self.reply_provider.lock().unwrap() = Some(w.provider.clone());
+        self.clear_mismatched_wait(&w.provider);
         if w.remember {
             self.prefs.chosen(&w.provider, &w.model);
         }
@@ -301,6 +312,8 @@ impl Runtime {
 
     pub fn model_chosen(&self, provider: &str, model: &str) {
         *self.last_model.lock().unwrap() = Some((provider.to_owned(), model.to_owned()));
+        *self.reply_provider.lock().unwrap() = Some(provider.to_owned());
+        self.clear_mismatched_wait(provider);
         *self.want_model.lock().unwrap() = Some(WantModel { provider: provider.to_owned(), model: model.to_owned(), remember: true, level: None });
     }
 
@@ -314,7 +327,7 @@ impl Runtime {
         };
         let now = now_ms();
         let (reset, window) = self.limits.blocked(&provider, now)?;
-        if self.accounts.other_free(&provider, now) || self.accounts.cross_target(&provider, &self.limits).is_some() {
+        if self.accounts.other_free(&provider, now) || self.accounts.peek_cross_target(&provider, &self.limits).is_some() {
             return None;
         }
         let v = serde_json::json!({ "provider": provider, "inMs": reset.map(|t| t.saturating_sub(now)), "window": window });
@@ -890,12 +903,22 @@ impl Runtime {
 
     pub fn resume_stop(&self) {
         let Some(p) = self.resume.lock().unwrap().take() else { return };
+        *self.wait_for.lock().unwrap() = None;
         self.resume_tries.store(0, std::sync::atomic::Ordering::Relaxed);
         self.resume_publish(false);
-        // messages it held are not lost: the page puts them back in the message box
-        let texts: Vec<&str> = p.held.iter().filter_map(|h| h["message"].as_str()).collect();
-        if !texts.is_empty() {
-            let frame = serde_json::json!({ "type": "oven_unheld", "text": texts.join("\n\n") });
+        // messages it held are not lost: the page puts them back in the message box (including images)
+        let texts: Vec<&str> = p.held.iter().filter_map(|h| h["message"].as_str()).filter(|s| !s.is_empty()).collect();
+        let images: Vec<serde_json::Value> = p
+            .held
+            .iter()
+            .filter_map(|h| h["images"].as_array())
+            .flat_map(|a| a.iter().cloned())
+            .collect();
+        if !texts.is_empty() || !images.is_empty() {
+            let mut frame = serde_json::json!({ "type": "oven_unheld", "text": texts.join("\n\n") });
+            if !images.is_empty() {
+                frame["images"] = serde_json::Value::Array(images);
+            }
             let _ = self.events.send(Arc::from(frame.to_string()));
         }
     }
@@ -941,7 +964,7 @@ impl Runtime {
                 if waiting && !long.enabled() {
                     *g = None;
                     (true, false)
-                } else if w.next_at.is_some_and(|t| now_ms() >= t) {
+                } else if self.idle.load(std::sync::atomic::Ordering::Relaxed) && w.next_at.is_some_and(|t| now_ms() >= t) {
                     w.next_at = None;
                     (false, true)
                 } else {
@@ -1080,9 +1103,11 @@ impl Manager {
         let mut rx = rt.events.subscribe();
         self.close(id).await;
         let _ = tokio::time::timeout(Duration::from_secs(8), async {
-            while let Ok(line) = rx.recv().await {
-                if line.starts_with(r#"{"type":"oven_exit""#) {
-                    break;
+            loop {
+                match rx.recv().await {
+                    Ok(line) if line.starts_with(r#"{"type":"oven_exit""#) => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         })
@@ -1096,9 +1121,11 @@ impl Manager {
         let cwd = PathBuf::from(&old.info.cwd);
         self.close(id).await;
         let _ = tokio::time::timeout(Duration::from_secs(8), async {
-            while let Ok(line) = rx.recv().await {
-                if line.starts_with(r#"{"type":"oven_exit""#) {
-                    break;
+            loop {
+                match rx.recv().await {
+                    Ok(line) if line.starts_with(r#"{"type":"oven_exit""#) => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         })
@@ -1166,10 +1193,17 @@ impl Manager {
         if let Some(p) = &resolved_session {
             cmd.arg("--session").arg(p);
         }
+        let safe_arg = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.starts_with('-') && !s.chars().any(char::is_control);
         if let (Some(provider), Some(model)) = (&req.provider, &req.model) {
+            if !safe_arg(provider, 100) || !safe_arg(model, 200) {
+                anyhow::bail!("invalid provider or model");
+            }
             cmd.arg("--provider").arg(provider).arg("--model").arg(model);
         }
         if let Some(t) = &req.thinking {
+            if !safe_arg(t, 40) {
+                anyhow::bail!("invalid thinking level");
+            }
             cmd.arg("--thinking").arg(t);
         }
         for ext in [&self.cfg.retry_extension_path, &self.cfg.limits_extension_path, &self.cfg.compact_extension_path].into_iter().flatten() {
@@ -1235,7 +1269,7 @@ impl Manager {
             limit_checks: Default::default(),
             limit_found_at: Default::default(),
             abort_next_retry: Default::default(),
-            last_model: Mutex::new(None),
+            last_model: Mutex::new(req.provider.clone().zip(req.model.clone())),
             idle: std::sync::atomic::AtomicBool::new(true),
             notes: self.long.available(),
             last_failed: Default::default(),
@@ -1247,7 +1281,7 @@ impl Manager {
             queued: Default::default(),
             fails: Default::default(),
             accounts: self.accounts.clone(),
-            reply_provider: Mutex::new(None),
+            reply_provider: Mutex::new(req.provider.clone()),
             prefs: self.prefs.clone(),
             want_model: Mutex::new(None),
             auto: self.auto.clone(),
@@ -1351,10 +1385,19 @@ impl Manager {
                             if line.contains(r#""command":"set_model""#) && is_response(&line) {
                                 rt.model_answered(line.contains(r#""success":true"#));
                             }
-                            // the session's provider before any reply (a message held for a used-up plan needs it)
-                            if line.contains(r#""command":"get_state""#) && rt.reply_provider.lock().unwrap().is_none() {
-                                if let Some(p) = serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v["data"]["model"]["provider"].as_str().map(str::to_owned)) {
-                                    *rt.reply_provider.lock().unwrap() = Some(p);
+                            // keep the session's active provider/model synced from pi's own state & model switches
+                            if (line.contains(r#""command":"get_state""#) || line.contains(r#""command":"cycle_model""#))
+                                && is_response(&line)
+                                && line.contains(r#""success":true"#)
+                            {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                                    if let Some(p) = v["data"]["model"]["provider"].as_str() {
+                                        *rt.reply_provider.lock().unwrap() = Some(p.to_owned());
+                                        if let Some(m) = v["data"]["model"]["id"].as_str() {
+                                            *rt.last_model.lock().unwrap() = Some((p.to_owned(), m.to_owned()));
+                                        }
+                                        rt.clear_mismatched_wait(p);
+                                    }
                                 }
                             }
                             // the extension's look at the request about to go: for the log only, not the page
@@ -1431,6 +1474,7 @@ impl Manager {
                                 rt.last_failed.store(failed, std::sync::atomic::Ordering::Relaxed);
                                 if let Some(m) = model.as_ref().filter(|_| limit.is_none() && !failed) {
                                     *rt.last_model.lock().unwrap() = Some(m.clone());
+                                    rt.limit_found_at.store(0, std::sync::atomic::Ordering::SeqCst);
                                 }
                             }
                             let failed = matches!(event, Some(Event::Failed(_)));
@@ -1518,6 +1562,7 @@ impl Manager {
                                                 crate::accounts::Baton::Swapped { next, was } => {
                                                     crate::logs::event("baton", serde_json::json!({ "rt": rt.info.id, "result": "swapped", "provider": p }));
                                                     accounts.announce(Some(&rt.info.id), &next);
+                                                    usage.reset_gate(p);
                                                     let _ = usage.poll(&pi_bin, &limits, true, Some(p)).await;
                                                     rt.resume_baton(None, serde_json::json!({ "provider": next.provider, "email": next.email, "plan": next.plan, "was": was })).await;
                                                     return;
@@ -1562,15 +1607,17 @@ impl Manager {
                                             return;
                                         }
                                     }
-                                    // waiting for the reset: pi's own retries would only meet the same limit again
-                                    rt.stop_retrying().await;
-                                    *rt.wait_for.lock().unwrap() = provider.clone();
-                                    if confirmed || crate::resume::minutes_in(&error).is_some() {
-                                        rt.resume_begin(&error, found.map(|(t, m, _)| (t, m)));
-                                    } else {
-                                        // Claude's numbers do not show the plan used up (yet): ask them again in a few
-                                        // minutes; a used-up window then makes the wait its reset, otherwise it goes on
-                                        rt.resume_after(crate::resume::RATE_LIMIT_WAIT_MS, false);
+                                    if rt.resume_cfg.get().enabled {
+                                        // waiting for the reset: pi's own retries would only meet the same limit again
+                                        rt.stop_retrying().await;
+                                        *rt.wait_for.lock().unwrap() = provider.clone();
+                                        if confirmed || crate::resume::minutes_in(&error).is_some() {
+                                            rt.resume_begin(&error, found.map(|(t, m, _)| (t, m)));
+                                        } else {
+                                            // Claude's numbers do not show the plan used up (yet): ask them again in a few
+                                            // minutes; a used-up window then makes the wait its reset, otherwise it goes on
+                                            rt.resume_after(crate::resume::RATE_LIMIT_WAIT_MS, false);
+                                        }
                                     }
                                 });
                             }

@@ -304,7 +304,7 @@ export class Editors {
       doc.rev = r.rev;
       this.ownChange(path);
       doc.base = text;
-      doc.dirty = false;
+      doc.dirty = (this.textOf?.(path) ?? text) !== text;
       doc.conflict = null;
       this.onSaved?.(path, text);
     } catch (e) {

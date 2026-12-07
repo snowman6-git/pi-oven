@@ -9,13 +9,15 @@ export type SubagentInfo = 'tree' | 'summary';
 
 const KEY = 'pi-oven.settings';
 
-interface Saved { fx: StreamFx; font: FontSize; family: FontFamily; thinkingOpen: boolean; toolImages: ToolImages; metaContext: boolean; metaLimits: boolean; metaLimitText: boolean; extNotices: boolean; subagentView: SubagentView; subagentInfo: SubagentInfo; hideDupAccounts: boolean }
-const defaults: Saved = { fx: 'bounce', font: 'normal', family: 'maple', thinkingOpen: true, toolImages: 'always', metaContext: true, metaLimits: true, metaLimitText: true, extNotices: true, subagentView: 'chips', subagentInfo: 'tree', hideDupAccounts: false };
+interface Saved { fx: StreamFx; liveFx: StreamFx; font: FontSize; family: FontFamily; thinkingOpen: boolean; toolImages: ToolImages; metaContext: boolean; metaLimits: boolean; metaLimitText: boolean; extNotices: boolean; subagentView: SubagentView; subagentInfo: SubagentInfo; hideDupAccounts: boolean }
+const defaults: Saved = { fx: 'bounce', liveFx: 'bounce', font: 'normal', family: 'maple', thinkingOpen: true, toolImages: 'always', metaContext: true, metaLimits: true, metaLimitText: true, extNotices: true, subagentView: 'chips', subagentInfo: 'tree', hideDupAccounts: false };
 
 function read(): Saved {
   try {
     const v = { ...defaults, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') };
     // A saved value this version does not know (an older font choice) means the system font.
+    if (v.fx !== 'bounce' && v.fx !== 'fade' && v.fx !== 'ember' && v.fx !== 'none') v.fx = defaults.fx;
+    if (v.liveFx !== 'bounce' && v.liveFx !== 'fade' && v.liveFx !== 'ember' && v.liveFx !== 'none') v.liveFx = defaults.liveFx;
     if (v.family !== 'maple' && v.family !== 'system') v.family = 'system';
     if (v.toolImages !== 'always' && v.toolImages !== 'expanded') v.toolImages = 'always';
     if (v.subagentView !== 'chips' && v.subagentView !== 'tray') v.subagentView = 'chips';
@@ -28,6 +30,7 @@ class Settings {
   #s = $state<Saved>(read());
 
   get fx() { return this.#s.fx; }
+  get liveFx() { return this.#s.liveFx; }
   get font() { return this.#s.font; }
   get family() { return this.#s.family; }
   get thinkingOpen() { return this.#s.thinkingOpen; }

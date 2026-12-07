@@ -21,50 +21,74 @@
   let dlg: HTMLDialogElement;
   let panel = $state<HTMLElement>();
 
-  // One long page was hard to find things in: the settings are split by what they are about.
-  type Tab = 'view' | 'theme' | 'chat' | 'composer' | 'auto' | 'accounts' | 'pins' | 'models' | 'showcase' | 'server' | 'about';
-  const TABS: { id: Tab; icon: IconName }[] = [
-    { id: 'view', icon: 'globe' },
-    { id: 'theme', icon: 'light' },
-    { id: 'chat', icon: 'chat' },
-    { id: 'composer', icon: 'edit' },
-    { id: 'auto', icon: 'clock' },
-    { id: 'accounts', icon: 'shield' },
-    { id: 'pins', icon: 'pin' },
-    { id: 'models', icon: 'code' },
-    { id: 'showcase', icon: 'eye' },
-    { id: 'server', icon: 'link' },
-    { id: 'about', icon: 'info' },
+  // Split into two scopes: this browser (local UI) and the server (shared across devices).
+  type Tab = 'theme' | 'chat' | 'showcase' | 'accounts' | 'auto' | 'models' | 'server' | 'about';
+  const GROUPS: { id: 'local' | 'server'; tabs: { id: Tab; icon: IconName }[] }[] = [
+    {
+      id: 'local',
+      tabs: [
+        { id: 'theme', icon: 'light' },
+        { id: 'chat', icon: 'chat' },
+        { id: 'showcase', icon: 'eye' },
+      ],
+    },
+    {
+      id: 'server',
+      tabs: [
+        { id: 'accounts', icon: 'shield' },
+        { id: 'auto', icon: 'clock' },
+        { id: 'models', icon: 'code' },
+        { id: 'server', icon: 'link' },
+        { id: 'about', icon: 'info' },
+      ],
+    },
   ];
-  // kept by the server, not this browser: the schedule runs there, for every device
+  const TABS = GROUPS.flatMap((g) => g.tabs);
+  const TAB_ALIAS: Record<string, Tab> = { view: 'theme', composer: 'chat', pins: 'chat' };
+  const resolveTab = (v: string | null | undefined): Tab | null => {
+    if (!v) return null;
+    if (TABS.some((x) => x.id === v)) return v as Tab;
+    return TAB_ALIAS[v] ?? null;
+  };
+  const TAB_KEY = 'pi-oven.settings-tab';
+  const askedRaw = app.settingsTab;
+  app.settingsTab = null;
+  let tab = $state<Tab>(((): Tab => {
+    const asked = resolveTab(askedRaw);
+    if (asked) return asked;
+    try { return resolveTab(localStorage.getItem(TAB_KEY)) ?? 'theme'; } catch { return 'theme'; }
+  })());
+  if (askedRaw === 'pins') {
+    queueMicrotask(() => document.getElementById('st-pins')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  }
+
+  // kept by the server, not this browser: fetched lazily only when the relevant tab is open
   let longMode = $state<LongMode | null>(null);
   let longError = $state('');
-  $effect(() => { void app.rev.settings; api.longMode().then((m) => (longMode = m)).catch((e) => (longError = (e as Error).message)); });
+  $effect(() => { void app.rev.settings; if (tab !== 'auto') return; api.longMode().then((m) => (longMode = m)).catch((e) => (longError = (e as Error).message)); });
   let pollOn = $state<boolean | null>(null);
-  $effect(() => { void app.rev.settings; api.limitsPoll().then((p) => (pollOn = p.enabled)).catch(() => {}); });
+  $effect(() => { void app.rev.settings; if (tab !== 'accounts') return; api.limitsPoll().then((p) => (pollOn = p.enabled)).catch(() => {}); });
   async function setPoll(on: boolean) {
     try { pollOn = (await api.setLimitsPoll(on)).enabled; } catch (e) { app.flash((e as Error).message); }
   }
   let cache = $state<{ enabled: boolean; fromEnv: boolean } | null>(null);
   let cacheError = $state('');
-  $effect(() => { void app.rev.settings; api.claudeCache().then((c) => (cache = c)).catch(() => {}); });
+  $effect(() => { void app.rev.settings; if (tab !== 'auto') return; api.claudeCache().then((c) => (cache = c)).catch(() => {}); });
   async function setCache(on: boolean) {
     try { cache = await api.setClaudeCache(on); cacheError = ''; } catch (e) { cacheError = (e as Error).message; }
   }
-  // pi-lens add-on: shown only when the open session has pi-lens
-  const hasLens = $derived(!!app.current?.hasLens);
+  // pi-lens add-on: shown when any open session has pi-lens
+  const hasLens = $derived(!!app.current?.hasLens || app.chats.some((c) => c.hasLens));
   let lens = $state<{ inject: boolean; fromEnv: boolean } | null>(null);
   let lensError = $state('');
   let lensChanged = $state(false);
-  $effect(() => { void app.rev.settings; if (hasLens) api.lensSettings().then((l) => (lens = l)).catch(() => {}); });
+  $effect(() => { void app.rev.settings; if (tab !== 'auto' || !hasLens) return; api.lensSettings().then((l) => (lens = l)).catch(() => {}); });
   async function setLens(on: boolean) {
     try { lens = await api.setLens(on); lensError = ''; lensChanged = true; } catch (e) { lensError = (e as Error).message; }
   }
   async function restartForLens() {
-    const c = app.current;
-    if (!c) return;
     app.settingsOpen = false;
-    await app.restartChat(c);
+    await app.restartIdle();
   }
   // Compaction: the wait, the smallest size, the plan-nearly-used action (pi-oven's, kept by the server) and pi's own
   // keepRecentTokens (in pi's settings.json)
@@ -74,8 +98,8 @@
   let customText = $state('');
   let idleStr = $state(''), minStr = $state(''), pctStr = $state(''), keepStr = $state('');
   const acSync = (a: AutoCompactSettings) => { idleStr = String(a.idleMinutes); minStr = String(a.minTokens); pctStr = String(a.limitPercent); };
-  $effect(() => { void app.rev.settings; api.autoCompact().then((a) => { ac = a; acSync(a); if (a.limitAction === 'custom') customText = a.limitPrompt; }).catch((e) => (acError = (e as Error).message)); });
-  $effect(() => { void app.rev.settings; api.piCompaction().then((k) => { keep = k; keepStr = String(k.keepRecentTokens ?? k.default); acError = ''; }).catch((e) => (acError = (e as Error).message)); });
+  $effect(() => { void app.rev.settings; if (tab !== 'auto') return; api.autoCompact().then((a) => { ac = a; acSync(a); if (a.limitAction === 'custom') customText = a.limitPrompt; }).catch((e) => (acError = (e as Error).message)); });
+  $effect(() => { void app.rev.settings; if (tab !== 'auto') return; api.piCompaction().then((k) => { keep = k; keepStr = String(k.keepRecentTokens ?? k.default); acError = ''; }).catch((e) => (acError = (e as Error).message)); });
   const whole = (s: string) => Number(s.replace(/[,\s]/g, '') || NaN);
   async function saveAc(patch: Partial<AutoCompactSettings> = {}) {
     if (!ac) return;
@@ -98,10 +122,11 @@
   const minPresets = $derived([{ value: 50_000, label: tokens(50_000), desc: t('compact.min.d50000') }, { value: 120_000, label: tokens(120_000), desc: t('compact.min.d120000') }, { value: 200_000, label: tokens(200_000), desc: t('compact.min.d200000') }]);
   const keepPresets = $derived([{ value: 4_000, label: tokens(4_000), desc: t('compact.keep.d4000') }, { value: 20_000, label: tokens(20_000), desc: t('compact.keep.d20000') }, { value: 40_000, label: tokens(40_000), desc: t('compact.keep.d40000') }]);
   const pctPresets = $derived([{ value: 25, label: '25%', desc: t('compact.pct.d25') }, { value: 15, label: '15%', desc: t('compact.pct.d15') }, { value: 10, label: '10%', desc: t('compact.pct.d10') }]);
-  // the models this pi knows, by provider
+  // the models pi knows, by provider (falls back to any open session if none is selected)
   const modelGroups = $derived.by(() => {
     const by = new Map<string, { id: string; name: string }[]>();
-    for (const m of app.current?.models ?? []) by.set(m.provider, [...(by.get(m.provider) ?? []), { id: m.id, name: m.name ?? m.id }]);
+    const list = app.current?.models.length ? app.current.models : (app.chats.find((c) => c.models.length > 0)?.models ?? []);
+    for (const m of list) by.set(m.provider, [...(by.get(m.provider) ?? []), { id: m.id, name: m.name ?? m.id }]);
     return [...by.entries()];
   });
   const modelKnown = $derived(!ac?.model || modelGroups.some(([p, ms]) => ms.some((m) => `${p}/${m.id}` === ac?.model)));
@@ -109,7 +134,7 @@
   let resumeSet = $state<ResumeSettings | null>(null);
   let resumeText = $state('');
   let resumeError = $state('');
-  $effect(() => { void app.rev.settings; api.resumeSettings().then((s) => {
+  $effect(() => { void app.rev.settings; if (tab !== 'auto') return; api.resumeSettings().then((s) => {
     // a text being typed is not replaced by the one saved elsewhere
     if (!resumeSet || resumeText === resumeSet.text) resumeText = s.text;
     resumeSet = s;
@@ -126,18 +151,11 @@
     catch (e) { box.checked = !box.checked; longError = (e as Error).message; }
   }
 
-
-  const TAB_KEY = 'pi-oven.settings-tab';
-  let tab = $state<Tab>(((): Tab => {
-    const asked = app.settingsTab;
-    app.settingsTab = null;
-    if (TABS.some((x) => x.id === asked)) return asked as Tab;
-    try { const v = localStorage.getItem(TAB_KEY); return TABS.some((x) => x.id === v) ? (v as Tab) : 'view'; } catch { return 'view'; }
-  })());
   function pick(id: Tab) {
     tab = id;
     try { localStorage.setItem(TAB_KEY, id); } catch { /* private mode */ }
     panel?.scrollTo({ top: 0 });
+    queueMicrotask(() => document.getElementById(`st-tab-${id}`)?.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
   }
   /** Arrow keys move between tabs (Home/End to the ends), and focus follows. */
   function onTabKey(e: KeyboardEvent) {
@@ -151,8 +169,12 @@
   }
   let server = $state(serverUrl.value);
   let replay = $state(0);
+  let liveReplay = $state(0);
 
-  $effect(() => dlg.showModal());
+  $effect(() => {
+    if (dlg && !dlg.open) dlg.showModal();
+    queueMicrotask(() => document.getElementById(`st-tab-${tab}`)?.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
+  });
 
   const themes = ['dark', 'light', 'auto'] as const;
   const saViews = ['chips', 'tray'] as const;
@@ -164,6 +186,10 @@
   function pickFx(id: StreamFx) {
     settings.set('fx', id);
     replay++;
+  }
+  function pickLiveFx(id: StreamFx) {
+    settings.set('liveFx', id);
+    liveReplay++;
   }
 
   let ruleName = $state('');
@@ -237,16 +263,19 @@
     </header>
 
     <div class="tabs" role="tablist" aria-label={t('settings.tabsLabel')} aria-orientation={app.narrow ? 'horizontal' : 'vertical'}>
-      {#each TABS as tb (tb.id)}
-        <button type="button" role="tab" id="st-tab-{tb.id}" aria-controls="st-panel" aria-selected={tab === tb.id} tabindex={tab === tb.id ? 0 : -1}
-          class:on={tab === tb.id} onclick={() => pick(tb.id)} onkeydown={onTabKey}>
-          <Icon name={tb.icon} size={16} />{t(`settings.tab.${tb.id}`)}
-        </button>
+      {#each GROUPS as g (g.id)}
+        <span class="tgroup" aria-hidden="true">{t(`settings.group.${g.id}`)}</span>
+        {#each g.tabs as tb (tb.id)}
+          <button type="button" role="tab" id="st-tab-{tb.id}" aria-controls="st-panel" aria-selected={tab === tb.id} tabindex={tab === tb.id ? 0 : -1}
+            class:on={tab === tb.id} onclick={() => pick(tb.id)} onkeydown={onTabKey}>
+            <Icon name={tb.icon} size={16} />{t(`settings.tab.${tb.id}`)}
+          </button>
+        {/each}
       {/each}
     </div>
 
     <div class="panel" id="st-panel" role="tabpanel" aria-labelledby="st-tab-{tab}" bind:this={panel}>
-      {#if tab === 'view'}
+      {#if tab === 'theme'}
       <section>
         <h3>{t('settings.language')}</h3>
         <div class="seg" role="radiogroup" aria-label={t('settings.language')}>
@@ -256,7 +285,6 @@
         </div>
         <p class="note">{t('settings.languageHint')}</p>
       </section>
-      {:else if tab === 'theme'}
       <section>
         <h3>{S.theme}</h3>
         <div class="seg" role="radiogroup" aria-label={S.theme}>
@@ -298,33 +326,38 @@
         {/key}
       </section>
       <section>
-        <h3>{t('settings.accts.title')}</h3>
-        <label class="row">
-          <span>{t('settings.accts.hide')}<small>{t('settings.accts.hideHint')}</small></span>
-          <input class="switch" type="checkbox" role="switch" checked={settings.hideDupAccounts} onchange={(e) => settings.set('hideDupAccounts', e.currentTarget.checked)} />
-        </label>
-      </section>
-      <section>
-        <h3>{t('settings.saInfo.title')}</h3>
-        <div class="seg" role="radiogroup" aria-label={t('settings.saInfo.title')}>
-          {#each saInfos as v (v)}
-            <button type="button" role="radio" aria-checked={settings.subagentInfo === v} class:on={settings.subagentInfo === v} onclick={() => settings.set('subagentInfo', v)}>{t(`settings.saInfo.${v}`)}</button>
-          {/each}
-        </div>
-        <SaExample part="info" />
-      </section>
-      <section>
-        <h3>{t('settings.sa.title')}</h3>
-        <div class="fx" role="radiogroup" aria-label={t('settings.sa.title')}>
-          {#each saViews as v (v)}
-            <button type="button" role="radio" aria-checked={settings.subagentView === v} class:on={settings.subagentView === v} onclick={() => settings.set('subagentView', v)}>
-              <b>{t(`settings.sa.${v}.name`)}</b><small>{t(`settings.sa.${v}.hint`)}</small>
+        <h3>{t('settings.liveFx.title')}</h3>
+        <div class="fx" role="radiogroup" aria-label={t('settings.liveFx.title')}>
+          {#each fxs as f (f)}
+            <button type="button" role="radio" aria-checked={settings.liveFx === f} class:on={settings.liveFx === f} onclick={() => pickLiveFx(f)}>
+              <b>{t(`settings.fx.${f}.name`)}</b><small>{t(`settings.fx.${f}.hint`)}</small>
             </button>
           {/each}
         </div>
-        <SaExample part="runs" />
+        {#key liveReplay}
+          <p class="sample mono" data-fx={settings.liveFx} aria-hidden="true">
+            {#each t('settings.liveFx.sample').split(' ') as w, i}
+              <span class="w" style="animation-delay:{i * 90}ms">{w}</span>{' '}
+            {/each}
+          </p>
+        {/key}
       </section>
       {:else if tab === 'chat'}
+      <section>
+        <h3>{t('settings.meta.title')}</h3>
+        <label class="row">
+          <span>{t('settings.meta.context')}</span>
+          <input class="switch" type="checkbox" role="switch" checked={settings.metaContext} onchange={(e) => settings.set('metaContext', e.currentTarget.checked)} />
+        </label>
+        <label class="row">
+          <span>{t('settings.meta.limits')}<small>{t('settings.meta.limitsHint')}</small></span>
+          <input class="switch" type="checkbox" role="switch" checked={settings.metaLimits} onchange={(e) => settings.set('metaLimits', e.currentTarget.checked)} />
+        </label>
+        <label class="row">
+          <span>{t('settings.meta.limitText')}</span>
+          <input class="switch" type="checkbox" role="switch" checked={settings.metaLimitText} disabled={!settings.metaLimits} onchange={(e) => settings.set('metaLimitText', e.currentTarget.checked)} />
+        </label>
+      </section>
       <section>
         <h3>{t('settings.toolImg.title')}</h3>
         <div class="seg" role="radiogroup" aria-label={t('settings.toolImg.title')}>
@@ -349,30 +382,45 @@
         </label>
         {#if app.notifyOn && notifyPerm !== 'granted'}<p class="note">{canNotify ? t('settings.notifyBlocked') : t('settings.notifyInsecure')}</p>{/if}
       </section>
-      {:else if tab === 'composer'}
       <section>
-        <h3>{t('settings.meta.title')}</h3>
-        <label class="row">
-          <span>{t('settings.meta.context')}</span>
-          <input class="switch" type="checkbox" role="switch" checked={settings.metaContext} onchange={(e) => settings.set('metaContext', e.currentTarget.checked)} />
-        </label>
-        <label class="row">
-          <span>{t('settings.meta.limits')}<small>{t('settings.meta.limitsHint')}</small></span>
-          <input class="switch" type="checkbox" role="switch" checked={settings.metaLimits} onchange={(e) => settings.set('metaLimits', e.currentTarget.checked)} />
-        </label>
-        <label class="row">
-          <span>{t('settings.meta.limitText')}</span>
-          <input class="switch" type="checkbox" role="switch" checked={settings.metaLimitText} disabled={!settings.metaLimits} onchange={(e) => settings.set('metaLimitText', e.currentTarget.checked)} />
-        </label>
+        <h3>{t('settings.sa.title')}</h3>
+        <div class="fx" role="radiogroup" aria-label={t('settings.sa.title')}>
+          {#each saViews as v (v)}
+            <button type="button" role="radio" aria-checked={settings.subagentView === v} class:on={settings.subagentView === v} onclick={() => settings.set('subagentView', v)}>
+              <b>{t(`settings.sa.${v}.name`)}</b><small>{t(`settings.sa.${v}.hint`)}</small>
+            </button>
+          {/each}
+        </div>
+        <SaExample part="runs" />
       </section>
       <section>
-        <h3>{t('limits.pollSection')}</h3>
-        {#if pollOn != null}
-          <label class="row">
-            <span>{t('limits.pollName')}<small>{t('limits.pollHint')}</small></span>
-            <input class="switch" type="checkbox" role="switch" checked={pollOn} onchange={(e) => setPoll(e.currentTarget.checked)} />
-          </label>
+        <h3>{t('settings.saInfo.title')}</h3>
+        <div class="seg" role="radiogroup" aria-label={t('settings.saInfo.title')}>
+          {#each saInfos as v (v)}
+            <button type="button" role="radio" aria-checked={settings.subagentInfo === v} class:on={settings.subagentInfo === v} onclick={() => settings.set('subagentInfo', v)}>{t(`settings.saInfo.${v}`)}</button>
+          {/each}
+        </div>
+        <SaExample part="info" />
+      </section>
+      <section id="st-pins">
+        <h3>{t('settings.pins.title')}</h3>
+        <p class="note">{@html t('settings.pins.note')}</p>
+        {#if pinRules.list.length}
+          <ul class="rules">
+            {#each pinRules.list as r (r.id)}
+              <li>
+                <label class="row"><span><b>{r.name}</b><small class="mono">{r.pattern}</small></span><input class="switch" type="checkbox" role="switch" checked={r.on} onchange={(e) => pinRules.toggle(r.id, e.currentTarget.checked)} /></label>
+                <button class="btn quiet" type="button" aria-label={t('settings.pins.removeLabel', { name: r.name })} onclick={() => pinRules.remove(r.id)}>{t('settings.pins.remove')}</button>
+              </li>
+            {/each}
+          </ul>
         {/if}
+        <form class="newrule" onsubmit={(e) => { e.preventDefault(); addRule(); }}>
+          <input class="field" bind:value={ruleName} placeholder={t('settings.pins.name')} maxlength="40" aria-label={t('settings.pins.nameLabel')} />
+          <input class="field mono" bind:value={rulePattern} placeholder={t('settings.pins.pattern')} spellcheck="false" autocomplete="off" aria-label={t('settings.pins.regex')} />
+          <button class="btn" type="submit">{t('settings.pins.add')}</button>
+        </form>
+        {#if ruleError}<p class="note err" role="alert">{ruleError}</p>{/if}
       </section>
       {:else if tab === 'auto'}
       <section>
@@ -487,26 +535,21 @@
       {/if}
       {:else if tab === 'accounts'}
       <AccountsSection />
-      {:else if tab === 'pins'}
       <section>
-        <h3>{t('settings.pins.title')}</h3>
-        <p class="note">{@html t('settings.pins.note')}</p>
-        {#if pinRules.list.length}
-          <ul class="rules">
-            {#each pinRules.list as r (r.id)}
-              <li>
-                <label class="row"><span><b>{r.name}</b><small class="mono">{r.pattern}</small></span><input class="switch" type="checkbox" role="switch" checked={r.on} onchange={(e) => pinRules.toggle(r.id, e.currentTarget.checked)} /></label>
-                <button class="btn quiet" type="button" aria-label={t('settings.pins.removeLabel', { name: r.name })} onclick={() => pinRules.remove(r.id)}>{t('settings.pins.remove')}</button>
-              </li>
-            {/each}
-          </ul>
+        <h3>{t('limits.pollSection')}</h3>
+        {#if pollOn != null}
+          <label class="row">
+            <span>{t('limits.pollName')}<small>{t('limits.pollHint')}</small></span>
+            <input class="switch" type="checkbox" role="switch" checked={pollOn} onchange={(e) => setPoll(e.currentTarget.checked)} />
+          </label>
         {/if}
-        <form class="newrule" onsubmit={(e) => { e.preventDefault(); addRule(); }}>
-          <input class="field" bind:value={ruleName} placeholder={t('settings.pins.name')} maxlength="40" aria-label={t('settings.pins.nameLabel')} />
-          <input class="field mono" bind:value={rulePattern} placeholder={t('settings.pins.pattern')} spellcheck="false" autocomplete="off" aria-label={t('settings.pins.regex')} />
-          <button class="btn" type="submit">{t('settings.pins.add')}</button>
-        </form>
-        {#if ruleError}<p class="note err" role="alert">{ruleError}</p>{/if}
+      </section>
+      <section>
+        <h3>{t('settings.accts.title')}</h3>
+        <label class="row">
+          <span>{t('settings.accts.hide')}<small>{t('settings.accts.hideHint')}</small></span>
+          <input class="switch" type="checkbox" role="switch" checked={settings.hideDupAccounts} onchange={(e) => settings.set('hideDupAccounts', e.currentTarget.checked)} />
+        </label>
       </section>
       {:else if tab === 'models'}
       <section>
@@ -628,6 +671,21 @@
     padding: 12px 10px;
     border-right: 1px solid var(--rule);
     background: var(--paper-sunk);
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .tgroup {
+    padding: 10px 10px 4px;
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--ink-3);
+    letter-spacing: 0.02em;
+  }
+  .tgroup:first-child {
+    padding-top: 2px;
   }
   .tabs button {
     display: flex;
@@ -714,7 +772,6 @@
     border-color: var(--accent);
     background: var(--accent-wash);
   }
-  small,
   .rules { list-style: none; margin: 0 0 10px; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .rules li { display: flex; align-items: center; gap: 8px; }
   .rules li .row { flex: 1; min-width: 0; }
@@ -725,6 +782,7 @@
   .newrule { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: 8px; }
   .note.err { color: var(--bad); }
   @media (max-width: 720px) { .newrule { grid-template-columns: minmax(0, 1fr); } }
+  small,
   .note {
     color: var(--ink-3);
     font-size: 12.5px;
@@ -798,17 +856,25 @@
       padding: calc(12px + env(safe-area-inset-top)) 12px 10px 16px;
     }
     .tabs {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      display: flex;
+      overflow-x: auto;
+      overflow-y: hidden;
+      gap: 4px;
       padding: 8px 12px;
       border-right: 0;
       border-bottom: 1px solid var(--rule);
     }
+    .tgroup {
+      display: none;
+    }
     .tabs button {
+      flex: none;
       justify-content: center;
       gap: 6px;
       height: 34px;
-      padding: 0 6px;
+      padding: 0 11px;
       font-size: 13.5px;
+      white-space: nowrap;
     }
     .panel {
       padding: 18px 16px calc(24px + env(safe-area-inset-bottom));

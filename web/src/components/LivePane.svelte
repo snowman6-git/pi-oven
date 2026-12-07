@@ -7,7 +7,9 @@
   import { addedLines, countLines, draftCounts, editLines, gitLines, piLines, type Line } from '../lib/composing';
   import { isImage } from '../lib/editor.svelte';
   import { highlight } from '../lib/markdown';
+  import { settings } from '../lib/settings.svelte';
   import { showcase } from '../lib/showcase.svelte';
+  import { FX_MS, Reveal } from '../lib/stream-fx';
   import { baseName } from '../lib/util';
   import FileIcon from './FileIcon.svelte';
   import Icon from './Icon.svelte';
@@ -120,6 +122,57 @@
     return h;
   }
 
+  // ── streaming reveal per line while composing (same effects as main chat, chosen in Settings → Theme) ──
+  const reveals = new Map<string, { rev: Reveal; text: string; born: number }>();
+  let revealScope = '';
+  let seededScope = '';
+  $effect(() => {
+    const scope = draft?.phase === 'composing' && path ? `${path}\0${draft.id}` : '';
+    if (scope !== revealScope) {
+      reveals.clear();
+      revealScope = scope;
+      seededScope = '';
+    }
+    if (scope && seededScope !== scope && parts.some((p) => p.lines.length > 0)) {
+      // If we switched onto a file that already has lines, mark those existing lines as already revealed
+      // so only newly arriving chunks animate.
+      const total = parts.reduce((n, p) => n + p.lines.length, 0);
+      if (total > 2) {
+        parts.forEach((p, pi) => {
+          p.lines.forEach((l, lj) => {
+            const lk = `${pi}:${p.above != null ? (l.n ?? lj) : lj}`;
+            const raw = showcase.text(l.x);
+            const rev = new Reveal();
+            rev.seed(raw.length);
+            reveals.set(lk, { rev, text: raw, born: 0 });
+          });
+        });
+      }
+      seededScope = scope;
+    }
+  });
+
+  function renderLine(partIdx: number, lineKey: number, raw: string, composing: boolean): string {
+    const html = paint(raw);
+    if (!composing || settings.liveFx === 'none' || !raw) return html;
+    const lk = `${partIdx}:${lineKey}`;
+    const now = performance.now();
+    let entry = reveals.get(lk);
+    if (!entry) {
+      entry = { rev: new Reveal(), text: raw, born: now };
+      reveals.set(lk, entry);
+      if (reveals.size > 600) {
+        const first = reveals.keys().next().value;
+        if (first !== undefined) reveals.delete(first);
+      }
+    } else if (entry.text !== raw) {
+      entry.text = raw;
+      entry.born = now;
+    } else if (now - entry.born >= FX_MS) {
+      return html;
+    }
+    return entry.rev.apply(html);
+  }
   // ── staying at the end of what is being written ─────────────────────────
   let code = $state<HTMLElement>();
   let stuck = true;
@@ -173,7 +226,7 @@
     </div>
     <div class="win">
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-      <div class="code hl" data-priv="files" class:dead={!!failed} tabindex="0" role="group" aria-label={baseName(path)} bind:this={code} onscroll={onScroll}
+      <div class="code hl" data-priv="files" data-fx={settings.liveFx} class:dead={!!failed} tabindex="0" role="group" aria-label={baseName(path)} bind:this={code} onscroll={onScroll}
         onwheel={(e) => { if (e.deltaY < 0) letGo(); }} ontouchstart={(e) => (touchY = e.touches[0].clientY)} ontouchmove={(e) => { if (e.touches[0].clientY > touchY + 4) letGo(); }}
         onkeydown={(e) => { if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) letGo(); }}>
         {#if failed?.text && !failed.declined}<p class="say bad">{showcase.text(failed.text)}</p>{/if}
@@ -186,8 +239,9 @@
             {#if p.head}<p class="say">{p.head}</p>{/if}
             {#if p.above}<p class="say">{t('live.above', { n: p.above })}</p>{/if}
             {#each p.lines as l, j (p.above != null ? l.n ?? j : j)}
+              {@const lineKey = p.above != null ? (l.n ?? j) : j}
               {#if l.k === 'gap'}<div class="ln gap">⋯</div>
-              {:else}<div class="ln {l.k}"><span class="g" class:sign={l.n == null} aria-hidden="true">{l.n ?? (l.k === 'add' ? '+' : l.k === 'del' ? '−' : '')}</span><span class="x">{@html paint(showcase.text(l.x))}{#if draft?.phase === 'composing' && i === parts.length - 1 && j === p.lines.length - 1}<i class="caret"></i>{/if}</span></div>{/if}
+              {:else}<div class="ln {l.k}"><span class="g" class:sign={l.n == null} aria-hidden="true">{l.n ?? (l.k === 'add' ? '+' : l.k === 'del' ? '−' : '')}</span><span class="x">{@html renderLine(i, lineKey, showcase.text(l.x), draft?.phase === 'composing')}{#if draft?.phase === 'composing' && i === parts.length - 1 && j === p.lines.length - 1}<i class="caret"></i>{/if}</span></div>{/if}
             {/each}
             {#if p.below}<p class="say">{t('live.below', { n: p.below })}</p>{/if}
           </div>

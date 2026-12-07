@@ -11,7 +11,19 @@ pub fn allows(root: Option<&Path>, path: &Path) -> bool {
     let Some(root) = root else { return true };
     match path.canonicalize() {
         Ok(p) => p.starts_with(root),
-        Err(_) => path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir)) && path.starts_with(root),
+        Err(_) => {
+            if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+                return false;
+            }
+            let mut cur = path.parent();
+            while let Some(ancestor) = cur {
+                if let Ok(real) = ancestor.canonicalize() {
+                    return real.starts_with(root);
+                }
+                cur = ancestor.parent();
+            }
+            false
+        }
     }
 }
 

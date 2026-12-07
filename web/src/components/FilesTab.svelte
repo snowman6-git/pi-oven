@@ -233,8 +233,8 @@
   }
 
   function startNew(mode: 'file' | 'dir', parent: string) {
-    void reveal(parent).then(() => (editing = { mode, parent, value: '', busy: false }));
     editing = { mode, parent, value: '', busy: false };
+    void reveal(parent);
   }
 
   function startRename(path: string) {

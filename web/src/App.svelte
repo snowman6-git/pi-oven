@@ -124,8 +124,9 @@
   };
   $effect(() => {
     const n = overlayCount();
-    if (n > overlayDepth) history.pushState(null, '');
-    else if (n < overlayDepth && !popping) {
+    if (n > overlayDepth) {
+      for (let i = overlayDepth; i < n; i++) history.pushState(null, '');
+    } else if (n < overlayDepth && !popping) {
       selfBack++;
       history.go(n - overlayDepth); // one popstate, however many closed at once
     }

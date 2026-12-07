@@ -129,7 +129,13 @@ export class Chat {
   dialogs = $state<Dialog[]>([]);
   toasts = $state<Toast[]>([]);
   stderr = $state<string[]>([]);
-  prefill = $state<{ text: string; n: number } | null>(null);
+  prefill = $state<{ text: string; images?: ImagePart[]; append?: boolean; n: number } | null>(null);
+  /** Unsent composer draft, transcript scroll position, and git commit draft preserved across session switches. */
+  draftText = '';
+  draftImages: ImagePart[] = [];
+  scrollTop: number | null = null;
+  scrollStick = true;
+  gitCommitMsg = '';
   extTitle = $state<string | null>(null);
   permission = $state<Permission>('auto');
   /** From pi-background-tasks' status line ("bg 2 running · 1 failed · 1 done"). */
@@ -256,11 +262,14 @@ export class Chat {
   get hasPermissionExt() { return this.commands.some((c) => c.name === 'oven-permission'); }
 
   /** Records that arrive while history is loading are held, then applied in order. */
+  #openSeq = 0;
   async #open(again = false) {
+    const seq = ++this.#openSeq;
     this.#loading = true;
     this.#queued = [];
     // connected again (a phone that slept, a dropped link): only the history that came meanwhile
     await this.load(again);
+    if (seq !== this.#openSeq || this.#disposed) return;
     const queued = this.#queued;
     this.#loading = false;
     this.#queued = [];
@@ -595,6 +604,7 @@ export class Chat {
         this.conn.request<HistoryPart>(ask),
       ]);
       if (seq !== this.#loadSeq) return; // a later load is under way: an older answer must not overwrite it
+      this.#skipTs = null;
       this.#takeState(state);
       this.running = state.isStreaming;
       if (!this.running) this.runSince = null;
@@ -623,7 +633,6 @@ export class Chat {
   }
 
   async #loadMeta() {
-    this.#metaLoaded = true;
     const [cmds, models, levels] = await Promise.allSettled([
       this.conn.request<{ commands: SlashCommand[] }>({ type: 'get_commands' }),
       this.conn.request<{ models: ModelInfo[] }>({ type: 'get_available_models' }),
@@ -632,6 +641,9 @@ export class Chat {
     if (cmds.status === 'fulfilled') { this.commands = cmds.value.commands; this.refreshTodo(); }
     if (models.status === 'fulfilled') this.models = models.value.models;
     if (levels.status === 'fulfilled') this.levels = levels.value.levels;
+    if (cmds.status === 'fulfilled' && models.status === 'fulfilled' && levels.status === 'fulfilled') {
+      this.#metaLoaded = true;
+    }
   }
 
   #rereadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -716,9 +728,10 @@ export class Chat {
   }
 
   #sendTimer: ReturnType<typeof setTimeout> | undefined;
+  #bgDoneTimer: ReturnType<typeof setTimeout> | undefined;
 
   // ── commands ─────────────────────────────────────────────────────────────
-  async send(text: string, images: ImagePart[] = [], mode: 'steer' | 'followUp' = 'steer') {
+  async send(text: string, images: ImagePart[] = [], mode: 'steer' | 'followUp' = 'steer'): Promise<boolean> {
     const cmd: Record<string, unknown> = { type: 'prompt', message: text };
     if (images.length) cmd.images = images;
     if (this.running) cmd.streamingBehavior = mode;
@@ -727,15 +740,22 @@ export class Chat {
       this.waitSince = Date.now();
       this.#sending = true;
       clearTimeout(this.#sendTimer);
-      this.#sendTimer = setTimeout(() => (this.#sending = false), 15_000);
+      // While server auto-compaction is running, the prompt waits until compaction ends; keep the wait indicator alive.
+      const expire = () => {
+        if (this.compacting) { this.#sendTimer = setTimeout(expire, 5_000); return; }
+        this.#sending = false;
+      };
+      this.#sendTimer = setTimeout(expire, 15_000);
     }
     try {
       const r = await this.conn.request<{ held?: unknown } | undefined>(cmd);
       // the plan is used up: Zero-Waste keeps the message and sends it at the reset (the strip above shows it)
       if (r?.held) { this.#sending = false; this.waitSince = 0; }
+      return true;
     } catch (e) {
       this.#sending = false;
       this.notice('error', (e as Error).message);
+      return false;
     }
   }
 
@@ -886,6 +906,7 @@ export class Chat {
   dispose() {
     this.#disposed = true;
     clearTimeout(this.#sendTimer);
+    clearTimeout(this.#bgDoneTimer);
     clearTimeout(this.#noticeTimer);
     clearTimeout(this.#rereadTimer);
     this.#awaitingNotice.clear();
@@ -970,7 +991,7 @@ export class Chat {
         break;
       case 'oven_unheld':
         // the wait was stopped: the messages it held go back into the message box, not lost
-        this.prefill = { text: rec.text, n: Date.now() };
+        this.prefill = { text: rec.text ?? '', images: Array.isArray(rec.images) ? rec.images : undefined, append: true, n: Date.now() };
         break;
       case 'oven_halt':
         // the server stopped a run whose requests kept failing back to back (a loop, not pi's spaced retries)
@@ -996,6 +1017,7 @@ export class Chat {
         this.runSince = null;
         this.long = null;
         this.resume = null;
+        this.#skipTs = null;
         this.host.gone(this);
         break;
       case 'oven_lagged':
@@ -1003,6 +1025,7 @@ export class Chat {
         break;
 
       case 'agent_start':
+        clearTimeout(this.#bgDoneTimer);
         this.#ref = performance.now();
         if (!this.#sending) this.waitSince = Date.now(); // a message just sent has been waited on since it was sent
         this.#sending = false;
@@ -1010,9 +1033,11 @@ export class Chat {
         this.runSince = Date.now();
         this.host.changed();
         break;
-      case 'agent_settled':
+      case 'agent_settled': {
+        const wasRunning = this.running;
         this.running = false;
         this.runSince = null;
+        this.#skipTs = null;
         // pi delivers or drops what was queued before a run settles
         this.queue = { steering: [], followUp: [] };
         this.#sending = false;
@@ -1023,13 +1048,18 @@ export class Chat {
         this.host.changed();
         void this.refreshStats();
         void this.conn.request<SessionState>({ type: 'get_state' }).then((s) => this.#takeState(s)).catch(() => {});
-        if (!this.long) this.host.notify(this, 'done'); // an hourly try that failed is not the end of anything
+        // Only notify when a real live run finished and no background tasks, subagents, retry, or limit wait remain active.
+        if (wasRunning && !this.#replaying && !this.long && !this.resume && this.bg.running === 0 && this.sa.running === 0) {
+          this.host.notify(this, 'done');
+        }
         break;
+      }
       case 'turn_end':
         this.#scheduleStats();
         break;
 
       case 'message_start':
+        this.#skipTs = null;
         this.#delivered(rec.message as WireMessage);
         if (rec.message?.role === 'assistant') {
           const ts = rec.message.timestamp as number | undefined;
@@ -1292,7 +1322,15 @@ export class Chat {
           const wasRunning = this.bg.running > 0;
           this.bg = next;
           void this.refreshBgTasks();
-          if (wasRunning && next.running === 0) this.host.notify(this, 'done');
+          if (wasRunning && next.running === 0 && !this.#replaying) {
+            // Wait briefly: pi usually wakes up (`agent_start`) right away to process the background task result.
+            clearTimeout(this.#bgDoneTimer);
+            this.#bgDoneTimer = setTimeout(() => {
+              if (!this.#disposed && !this.running && this.bg.running === 0 && this.sa.running === 0 && !this.long && !this.resume) {
+                this.host.notify(this, 'done');
+              }
+            }, 800);
+          }
           break;
         }
         if (r.statusKey === 'oven-limits') {

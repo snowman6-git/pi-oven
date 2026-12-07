@@ -37,7 +37,7 @@
   function commitRename() {
     editing = false;
     const name = draft.trim();
-    if (name && name !== chat.state?.sessionName) void chat.rename(name);
+    if (name !== (chat.state?.sessionName ?? '')) void chat.rename(name);
   }
 </script>
 
@@ -106,7 +106,9 @@
         <button class="btn" type="button" onclick={() => chat.longAct('stop')}>{t('long.stop')}</button>
       </span>
     {:else if resume}
-      <span class="msg" title={(resume.known ? (resume.window ? t('resume.tipWindow', { window: windowName(resume.window), clock: clock(resume.at) }) : t('resume.tip', { clock: clock(resume.at) })) : t('resume.tipGuess')) + '\n' + showcase.tip('chat', resume.text)}>
+      {@const resumeTip = resume.known ? (resume.window ? t('resume.tipWindow', { window: windowName(resume.window), clock: clock(resume.at) }) : t('resume.tip', { clock: clock(resume.at) })) : t('resume.tipGuess')}
+      {@const resumeTextTip = showcase.tip('chat', resume.text)}
+      <span class="msg" title={resumeTextTip ? `${resumeTip}\n${resumeTextTip}` : resumeTip}>
         {t('resume.reached')} · {#if !resume.known}{t('resume.about')} {/if}<b class="clock">{runClock(resume.at - now)}</b> <span data-priv="chat">{t('resume.then', { text: showcase.text(resume.text) })}</span>
       </span>
       <span class="acts">

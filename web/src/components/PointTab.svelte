@@ -182,7 +182,7 @@
   small { color: var(--ink-3); font-size: 11.5px; }
   ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
   li { border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); padding: 7px 8px 7px 10px; display: grid; gap: 2px; min-width: 0; }
-  li.pin { border-color: color-mix(in srgb, var(--heat) 45%, var(--rule)); }
+  li.pin { border-color: color-mix(in srgb, var(--accent) 45%, var(--rule)); }
   .top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
   .lbl { font-size: 12.5px; font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .val { font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; min-width: 0; }

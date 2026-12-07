@@ -118,7 +118,7 @@ pub async fn fetch_latest() -> Result<Staged, String> {
 
     let dir = work_dir();
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    crate::config::create_private_dir(&dir).map_err(|e| e.to_string())?;
     let archive = dir.join("server.tar.gz");
     curl(&url(&server), Some(&archive)).await?;
     let archive2 = archive.clone();
@@ -154,12 +154,15 @@ pub async fn fetch_latest() -> Result<Staged, String> {
 pub fn replace_exe(new: &Path) -> Result<PathBuf, String> {
     let (exe, _) = exe().ok_or("cannot tell where pi-oven runs from")?;
     let dir = exe.parent().ok_or("no folder")?;
-    let tmp = dir.join(format!(".pi-oven.update-{}", std::process::id()));
+    let tmp = dir.join(format!(".pi-oven.update-{}-{}", std::process::id(), crate::config::random_hex(6)));
     let res = (|| -> std::io::Result<()> {
-        std::fs::copy(new, &tmp)?;
+        let mut src = std::fs::File::open(new)?;
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        std::io::copy(&mut src, &mut dst)?;
         let mode = std::fs::metadata(exe)?.permissions();
-        std::fs::set_permissions(&tmp, mode)?;
-        std::fs::File::open(&tmp)?.sync_all()?;
+        dst.set_permissions(mode)?;
+        dst.sync_all()?;
+        drop(dst);
         std::fs::rename(&tmp, exe)
     })();
     if let Err(e) = res {
@@ -327,7 +330,7 @@ pub async fn check(State(app): State<Arc<AppState>>) -> Response {
 pub async fn apply(State(app): State<Arc<AppState>>) -> Response {
     let u = app.self_update.clone();
     let Ok(one) = u.busy.clone().try_lock_owned() else { return fail(StatusCode::CONFLICT, tr!("이미 확인하거나 업데이트하는 중입니다", "already checking or updating")) };
-    let staged = u.staged.lock().unwrap().clone().filter(|s| s.bin.is_file());
+    let staged = u.staged.lock().unwrap().clone().filter(|s| std::fs::symlink_metadata(&s.bin).is_ok_and(|m| m.is_file()));
     let s = match staged {
         Some(s) => s,
         None => match fetch_latest().await {
@@ -339,7 +342,20 @@ pub async fn apply(State(app): State<Arc<AppState>>) -> Response {
         return fail(StatusCode::CONFLICT, tr!("이미 최신입니다", "already up to date"));
     }
     let bin = s.bin.clone();
-    match tokio::task::spawn_blocking(move || replace_exe(&bin)).await {
+    let expected_hash = s.hash.clone();
+    match tokio::task::spawn_blocking(move || {
+        let meta = std::fs::symlink_metadata(&bin).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("staged binary is not a regular file".to_owned());
+        }
+        let got = sha256_file(&bin).map_err(|e| e.to_string())?;
+        if got != expected_hash {
+            return Err("staged binary hash mismatch".to_owned());
+        }
+        replace_exe(&bin)
+    })
+    .await
+    {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),

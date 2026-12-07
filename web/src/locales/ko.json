@@ -92,18 +92,19 @@
     "loading": "불러오는 중…"
   },
   "settings": {
+    "group": {
+      "local": "이 브라우저",
+      "server": "서버 전체"
+    },
     "tab": {
-      "view": "일반",
-      "theme": "테마",
-      "chat": "대화",
-      "pins": "Pin",
+      "theme": "화면 · 테마",
+      "chat": "대화 · 입력",
       "models": "모델",
       "showcase": "쇼케이스",
       "server": "연결",
       "about": "정보",
-      "composer": "입력창",
       "auto": "자동 진행",
-      "accounts": "계정"
+      "accounts": "계정 · 한도"
     },
     "theme": {
       "dark": "다크",
@@ -143,6 +144,10 @@
       },
       "title": "답변이 나타나는 효과",
       "sample": "지금 쓰는 답변은 이런 식으로 나타납니다."
+    },
+    "liveFx": {
+      "title": "파일 실시간 작성이 나타나는 효과",
+      "sample": "const ready = await connect(url);"
     },
     "title": "설정",
     "tabsLabel": "설정 분류",

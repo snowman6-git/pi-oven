@@ -156,6 +156,8 @@ impl Limits {
     /// Put `e` in, older or not: another account just took over, and these are its numbers.
     pub fn replace(&self, e: Entry) {
         self.switched.lock().unwrap().insert(e.provider.clone(), crate::runtime::now_ms());
+        self.reached.lock().unwrap().remove(&e.provider);
+        self.problems.lock().unwrap().remove(&e.provider);
         let windows: Vec<_> = e.windows.iter().map(|w| serde_json::json!({ "minutes": w.minutes, "used": w.used })).collect();
         crate::logs::event("limits", serde_json::json!({ "provider": e.provider, "plan": e.plan, "windows": windows, "reached": e.limit_reached, "account": "switched" }));
         self.map.lock().unwrap().insert(e.provider.clone(), e);

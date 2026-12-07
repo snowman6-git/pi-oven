@@ -1,6 +1,7 @@
 <script lang="ts">
   import { S } from '../lib/strings';
   import { t, type Key } from '../lib/i18n.svelte';
+  import { untrack } from 'svelte';
   import { api, type GitFile, type GitOverview } from '../lib/api';
   import { app } from '../lib/app.svelte';
   import { showcase } from '../lib/showcase.svelte';
@@ -16,7 +17,8 @@
   let error = $state<string | null>(null);
   let loading = $state(false);
   let busy = $state(false);
-  let message = $state('');
+  let message = $state(untrack(() => chat.gitCommitMsg));
+  $effect(() => { chat.gitCommitMsg = message; });
   let problem = $state<string | null>(null);
   let sel = $state<string | null>(null);
   let diff = $state<{ path: string; text?: string; error?: string } | null>(null);
@@ -86,14 +88,19 @@
     await load();
   }
 
-  $effect(() => { void load(); });
+  $effect(() => {
+    void id;
+    untrack(() => void load());
+  });
   // pi works in this folder: keep up while it does, and look once more when it stops.
   $effect(() => {
     if (!chat.running) return;
-    const t = setInterval(load, 4000);
+    const t = setInterval(() => void load(), 4000);
     return () => clearInterval(t);
   });
-  $effect(() => { if (!chat.running) void load(); });
+  $effect(() => {
+    if (!chat.running) untrack(() => void load());
+  });
 
   const dir = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/', p.length - 2) + 1) : '');
   const name = (p: string) => p.slice(dir(p).length);

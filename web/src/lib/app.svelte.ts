@@ -105,6 +105,7 @@ class App {
       });
       this.home = info.home;
       this.bootError = '';
+      this.error = null;
       this.status = 'ready';
     } catch (e) {
       this.status = e instanceof AuthError ? 'auth' : 'down';
@@ -167,10 +168,16 @@ class App {
   /** `chat`'s place in the list goes to the runtime `rt` (pi started again). The list may have it already: the server's
       change event can come before the answer that started it. */
   #replace(chat: Chat, rt: RuntimeInfo): Chat {
-    const at = this.chats.indexOf(chat);
+    const draftText = chat.draftText;
+    const draftImages = chat.draftImages;
+    const gitCommitMsg = chat.gitCommitMsg;
     chat.dispose();
     const next = this.chats.find((c) => c.runtime.id === rt.id) ?? new Chat(rt, this.#host());
+    if (!next.draftText && draftText) next.draftText = draftText;
+    if (!next.draftImages.length && draftImages.length) next.draftImages = draftImages;
+    if (!next.gitCommitMsg && gitCommitMsg) next.gitCommitMsg = gitCommitMsg;
     const list = this.chats.filter((c) => c !== next);
+    const at = list.indexOf(chat);
     list.splice(at >= 0 ? at : list.length, at >= 0 ? 1 : 0, next);
     this.chats = list;
     return next;
@@ -201,6 +208,10 @@ class App {
   // ── the server's change events (`/api/events`) ──────────────────────────
   #events: AbortController | null = null;
   #heard = 0;
+  #stopEvents() {
+    this.#events?.abort();
+    this.#events = null;
+  }
   #listen() {
     if (this.#events) return;
     const ctl = new AbortController();
@@ -252,13 +263,17 @@ class App {
         ctl.signal.removeEventListener('abort', stop);
       }
       if (ctl.signal.aborted) return;
-      await new Promise((r) => setTimeout(r, Math.min(30_000, 1000 * 2 ** retry++)));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => { ctl.signal.removeEventListener('abort', done); resolve(); }, Math.min(30_000, 1000 * 2 ** retry++));
+        const done = () => { clearTimeout(timer); resolve(); };
+        ctl.signal.addEventListener('abort', done, { once: true });
+      });
     }
   }
-  /** The server pings every 15 s; a stream silent for longer is dead (a phone slept with it open): start a new one. */
-  wakeEvents() {
+  /** The server pings every 15 s; a stream silent for longer or after a background sleep may be dead: start a new one. */
+  wakeEvents(awayMs = 0) {
     if (this.status !== 'ready') return;
-    if (this.#events && Date.now() - this.#heard < 40_000) return;
+    if (this.#events && awayMs < 5_000 && Date.now() - this.#heard < 18_000) return;
     this.#events?.abort();
     this.#events = null;
     this.#listen();
@@ -299,7 +314,7 @@ class App {
       notify: (c: Chat, kind: 'done' | 'ask') => this.#attention(c, kind),
       flash: (t: string) => this.flash(t),
       ask: (o: Parameters<App['ask']>[0]) => this.ask(o),
-      auth: (why: 'wrong' | 'locked') => { this.#lastAuth = why; this.status = 'auth'; },
+      auth: (why: 'wrong' | 'locked') => { this.#lastAuth = why; this.#stopEvents(); this.status = 'auth'; },
     };
   }
 
@@ -746,7 +761,7 @@ class App {
   #lastAuth: 'wrong' | 'locked' = 'wrong';
 
   #fail(e: unknown) {
-    if (e instanceof AuthError) this.status = 'auth';
+    if (e instanceof AuthError) { this.#lastAuth = e.why; this.#stopEvents(); this.status = 'auth'; }
     else this.error = (e as Error).message === 'network' ? t('appmsg.network') : (e as Error).message;
   }
 }
@@ -760,11 +775,24 @@ window.addEventListener('focus', () => {
 });
 
 // Back from the background (a phone puts a page to sleep and its connections with it), or the network is back:
-// check every connection now instead of waiting for the next retry to come round.
+// prioritize the visible session immediately, then stagger background sessions so mobile radios aren't saturated.
+let hiddenAt = 0;
 const wake = () => {
-  if (document.hidden) return;
-  for (const c of app.chats) c.conn.nudge();
-  app.wakeEvents();
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    return;
+  }
+  const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
+  hiddenAt = 0;
+  const cur = app.current;
+  if (cur) cur.conn.nudge(awayMs);
+  app.wakeEvents(awayMs);
+  let i = 0;
+  for (const c of app.chats) {
+    if (c === cur) continue;
+    const delay = 150 * ++i;
+    setTimeout(() => { if (!document.hidden && app.chats.includes(c)) c.conn.nudge(awayMs); }, delay);
+  }
 };
 document.addEventListener('visibilitychange', wake);
 window.addEventListener('pageshow', wake);

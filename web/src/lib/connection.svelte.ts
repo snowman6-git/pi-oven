@@ -6,13 +6,17 @@ export type LinkState = 'connecting' | 'open' | 'reconnecting' | 'exited';
 type Pending = { resolve: (r: Response) => void; reject: (e: Error) => void };
 
 /** A connection that has not opened by now is given up on (an unreachable address would otherwise hang for the browser's own, much longer, limit). */
-const CONNECT_TIMEOUT = 5000;
-/** Waits between attempts: quick at first (on a LAN a restart is over in a second), then every 4 seconds. */
-const BACKOFF = [250, 500, 1000, 2000, 4000];
+const CONNECT_TIMEOUT = 3500;
+/** Waits between attempts: quick at first (on a LAN a restart is over in a second), then every 3 seconds. */
+const BACKOFF = [150, 350, 750, 1500, 3000];
 /** Nothing heard for this long on an open socket: ask something small, to find out whether it is still alive. */
 const IDLE_PROBE = 20_000;
-/** How long that question may take. */
-const PROBE_TIMEOUT = 4000;
+/** How long that question may take during normal operation. */
+const PROBE_TIMEOUT = 3500;
+/** How long a wake-up probe may take after returning from background: a healthy socket answers in <200 ms. */
+const WAKE_PROBE_TIMEOUT = 1200;
+/** After being in background this long on mobile, the OS has almost certainly dropped the TCP socket: reconnect immediately. */
+const WAKE_REPLACE_MS = 15_000;
 /** A history answer on its way is not a dead socket: nothing is heard until all of it is in (one frame), which on a
     slow link can take longer than the idle probe allows, and the probe's own answer waits behind it. So no probe
     while one is awaited, up to this long. */
@@ -37,6 +41,7 @@ export class Connection {
   #openTimer: ReturnType<typeof setTimeout> | undefined;
   #idleTimer: ReturnType<typeof setInterval> | undefined;
   #lastRx = performance.now();
+  #connectStartedAt = 0;
   #probing = false;
 
   /** The last try was refused for want of a login. */
@@ -92,6 +97,7 @@ export class Connection {
     if (attempt !== this.#attempt || this.#disposed) return;
     const ws = new WebSocket(api.wsUrl(this.runtimeId, ticket));
     this.#ws = ws;
+    this.#connectStartedAt = performance.now();
     clearTimeout(this.#openTimer);
     this.#openTimer = setTimeout(() => { if (ws.readyState !== WebSocket.OPEN) ws.close(); }, CONNECT_TIMEOUT);
     ws.onopen = () => {
@@ -158,12 +164,12 @@ export class Connection {
     void this.#connect();
   }
 
-  async #probe() {
+  async #probe(timeoutMs = PROBE_TIMEOUT) {
     if (this.#probing) return;
     this.#probing = true;
     const ws = this.#ws;
     try {
-      await this.request({ type: 'get_state' }, PROBE_TIMEOUT);
+      await this.request({ type: 'get_state' }, timeoutMs);
     } catch {
       if (this.#ws === ws && !this.#disposed) this.#replace();
     } finally {
@@ -172,11 +178,19 @@ export class Connection {
   }
 
   /** The page came back to the front, or the network came back: make sure there is a live connection, now. */
-  nudge() {
+  nudge(awayMs = 0) {
     if (this.#disposed || this.link === 'exited' || this.#stalled) return;
     const ws = this.#ws;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return this.#replace();
-    if (ws.readyState === WebSocket.OPEN && !this.#awaitingHistory()) void this.#probe();
+    if (ws.readyState === WebSocket.CONNECTING) {
+      if (awayMs >= 3000 || performance.now() - this.#connectStartedAt > 1500) this.#replace();
+      return;
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      if (awayMs >= WAKE_REPLACE_MS) return this.#replace();
+      if (this.#probing && awayMs >= 3000) return this.#replace();
+      if (!this.#awaitingHistory()) void this.#probe(awayMs > 0 ? WAKE_PROBE_TIMEOUT : PROBE_TIMEOUT);
+    }
   }
 
   #awaitingHistory() {

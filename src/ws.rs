@@ -262,6 +262,11 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                                     let Some(oldest) = mine_order.pop_front() else { break };
                                     mine.remove(&oldest);
                                 }
+                                while mine_order.len() > 2000 {
+                                    let Some(front) = mine_order.front() else { break };
+                                    if mine.contains_key(front) { break }
+                                    mine_order.pop_front();
+                                }
                                 if mine.insert(id.clone(), want).is_none() {
                                     mine_order.push_back(id);
                                 }

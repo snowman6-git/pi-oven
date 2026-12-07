@@ -114,7 +114,9 @@ pub fn client_ip(headers: &HeaderMap, peer: SocketAddr, trust_proxy: bool) -> Ip
     if trust_proxy {
         // Rightmost entry: appended by the reverse proxy itself (leftmost entries are client-spoofable).
         if let Some(ip) = headers
-            .get("x-forwarded-for")
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit(',').next())
             .and_then(|v| v.trim().parse().ok())
@@ -225,6 +227,8 @@ struct Inner {
     list: Vec<Session>,
     /// ticket -> (made at, the session it was made for)
     tickets: HashMap<String, (Instant, String)>,
+    /// Monotonic snapshot version so older async writes never overwrite newer ones.
+    version: u64,
 }
 
 /// What the file holds: the sessions, and which secrets they were signed in with (a salted, slow hash of them). Started
@@ -254,8 +258,8 @@ const FINGERPRINT_ROUNDS: u32 = 200_000;
 /// Login sessions (kept in `<cache>/auth-sessions.json`, as hashes) and one-time WebSocket tickets (memory only).
 pub struct Auth {
     inner: Mutex<Inner>,
-    /// Serializes disk writes so snapshots never race out of order.
-    io: Arc<Mutex<()>>,
+    /// Serializes disk writes and tracks the newest snapshot version written.
+    io: Arc<Mutex<u64>>,
     file: std::path::PathBuf,
     salt: String,
     secrets: String,
@@ -278,15 +282,15 @@ impl Auth {
             s.saved_at = s.last_used_at;
         }
         let me = Auth {
-            inner: Mutex::new(Inner { list, tickets: HashMap::new() }),
-            io: Arc::new(Mutex::new(())),
+            inner: Mutex::new(Inner { list, tickets: HashMap::new(), version: if forget { 1 } else { 0 } }),
+            io: Arc::new(Mutex::new(0)),
             file,
             salt,
             secrets: fp,
             revoked: tokio::sync::broadcast::channel(64).0,
         };
         if forget {
-            me.save(&[]);
+            me.save(&[], 1);
         }
         me
     }
@@ -314,16 +318,21 @@ impl Auth {
         serde_json::to_vec(&stored).ok()
     }
 
-    fn write_file(io: &Mutex<()>, file: &std::path::Path, bytes: &[u8]) {
-        let _g = io.lock().unwrap_or_else(|e| e.into_inner());
+    fn write_file(io: &Mutex<u64>, file: &std::path::Path, bytes: &[u8], version: u64) {
+        let mut last = io.lock().unwrap_or_else(|e| e.into_inner());
+        if version <= *last {
+            return;
+        }
         if let Err(e) = crate::config::atomic_write(file, bytes, true) {
             tracing::warn!("could not save {}: {e}", file.display());
+        } else {
+            *last = version;
         }
     }
 
-    fn save(&self, list: &[Session]) {
+    fn save(&self, list: &[Session], version: u64) {
         let Some(bytes) = self.save_bytes(list) else { return };
-        Self::write_file(&self.io, &self.file, &bytes);
+        Self::write_file(&self.io, &self.file, &bytes, version);
     }
 
     /// Who this token is (`Some(id)`), if it belongs to a live session.
@@ -348,18 +357,20 @@ impl Auth {
             let id = s.id.clone();
             let snapshot = if now.saturating_sub(s.saved_at) >= SAVE_EVERY_MS {
                 s.saved_at = now;
-                self.save_bytes(&g.list)
+                g.version += 1;
+                let ver = g.version;
+                self.save_bytes(&g.list).map(|b| (b, ver))
             } else {
                 None
             };
             (id, snapshot)
         };
-        if let Some(bytes) = snapshot {
+        if let Some((bytes, ver)) = snapshot {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let (io, file) = (self.io.clone(), self.file.clone());
-                rt.spawn_blocking(move || Self::write_file(&io, &file, &bytes));
+                rt.spawn_blocking(move || Self::write_file(&io, &file, &bytes, ver));
             } else {
-                Self::write_file(&self.io, &self.file, &bytes);
+                Self::write_file(&self.io, &self.file, &bytes, ver);
             }
         }
         Some(id)
@@ -382,10 +393,12 @@ impl Auth {
             }
             let device = device.chars().take(80).collect();
             g.list.push(Session { id: id.clone(), hash: hash_of(&token), device, created_at: now, last_used_at: now, saved_at: now });
-            (self.save_bytes(&g.list), evicted)
+            g.version += 1;
+            let ver = g.version;
+            (self.save_bytes(&g.list).map(|b| (b, ver)), evicted)
         };
-        if let Some(bytes) = snapshot {
-            Self::write_file(&self.io, &self.file, &bytes);
+        if let Some((bytes, ver)) = snapshot {
+            Self::write_file(&self.io, &self.file, &bytes, ver);
         }
         for gone_id in evicted {
             let _ = self.revoked.send(gone_id);
@@ -408,11 +421,18 @@ impl Auth {
             g.list.retain(|s| s.id != id);
             g.tickets.retain(|_, (_, of)| of != id);
             let removed = g.list.len() != before;
-            (removed, removed.then(|| self.save_bytes(&g.list)).flatten())
+            let snapshot = if removed {
+                g.version += 1;
+                let ver = g.version;
+                self.save_bytes(&g.list).map(|b| (b, ver))
+            } else {
+                None
+            };
+            (removed, snapshot)
         };
         if removed {
-            if let Some(bytes) = snapshot {
-                Self::write_file(&self.io, &self.file, &bytes);
+            if let Some((bytes, ver)) = snapshot {
+                Self::write_file(&self.io, &self.file, &bytes, ver);
             }
             let _ = self.revoked.send(id.to_owned());
         }

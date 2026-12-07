@@ -152,7 +152,7 @@
     const ok = ready;
     void d?.version;
     if (!cm || !view || !d || !ok) return;
-    untrack(() => {
+    return untrack(() => {
       if (shown && shown !== d && entries.has(shown)) entries.get(shown)!.state = view!.state;
       const e = stateFor(d);
       view!.setState(e.state);
@@ -255,7 +255,7 @@
   {/if}
 
   <div class="body">
-    <div class="cm" bind:this={host} class:off={!ready || previewing}></div>
+    <div class="cm" data-priv="files" bind:this={host} class:off={!ready || previewing}></div>
     {#if ready && previewing}
       <div class="md-view" data-priv="files"><Markdown source={rendered} /></div>
     {/if}

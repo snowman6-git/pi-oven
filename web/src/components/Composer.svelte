@@ -1,6 +1,7 @@
 <script lang="ts">
   import { grow, rise, shrink, sink } from '../lib/sheet';
   import { trackPopover } from '../lib/popover.svelte';
+  import { untrack } from 'svelte';
   import { t } from '../lib/i18n.svelte';
   import { app } from '../lib/app.svelte';
   import { handleSlash, builtins } from '../lib/builtins';
@@ -23,8 +24,12 @@
 
   type Menu = 'plus' | 'perm' | 'model' | 'think' | 'ctx' | 'limit' | null;
 
-  let text = $state('');
-  let images = $state<ImagePart[]>([]);
+  let text = $state(untrack(() => chat.draftText));
+  let images = $state<ImagePart[]>(untrack(() => [...chat.draftImages]));
+  $effect(() => {
+    chat.draftText = text;
+    chat.draftImages = images;
+  });
   let area: HTMLTextAreaElement;
   let fileInput: HTMLInputElement;
   let pick = $state(0);
@@ -77,11 +82,17 @@
     lastH = h;
   });
 
-  // Extensions and fork can put text back into the editor.
+  // Extensions, fork, and stopped Zero-Waste waits can put text (and images) back into the editor.
   $effect(() => {
     const p = chat.prefill;
     if (!p) return;
-    text = p.text;
+    if (p.append) {
+      if (p.text) text = text.trim() ? `${p.text}\n\n${text}` : p.text;
+      if (p.images?.length) images = [...images, ...p.images];
+    } else {
+      text = p.text;
+      if (p.images?.length) images = [...p.images];
+    }
     chat.prefill = null;
     queueMicrotask(() => area?.focus());
   });
@@ -97,9 +108,21 @@
       return;
     }
     // what is selected in the open file goes along (once); a slash command never carries it
+    const sentText = text;
+    const sentImages = images;
     const body = msg + (msg.startsWith('/') ? '' : chat.editors.takeContext());
-    void (mode === 'now' ? chat.sendNow(body, images) : chat.send(body, images, mode));
-    if (chat.conn.link === 'open') { text = ''; images = []; } // a dead link keeps the text: the send failed, the toast says so
+    text = '';
+    images = [];
+    if (mode === 'now') {
+      void chat.sendNow(body, sentImages);
+    } else {
+      void chat.send(body, sentImages, mode).then((ok) => {
+        if (!ok && !text && !images.length) {
+          text = sentText;
+          images = sentImages;
+        }
+      });
+    }
   }
 
   function accept(i: number) {

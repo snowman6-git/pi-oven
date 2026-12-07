@@ -283,6 +283,7 @@
       if (ev.n <= chat.played.event) continue;
       chat.played.event = ev.n;
       const play = () => {
+        if (!alive) return;
         if (chipOf(ev.id)) sound(ev.status === 'completed' ? 'bg-done' : 'bg-stop');
         celebrate(ev.id, ev.status);
       };
@@ -379,10 +380,13 @@
   // one after another, after the background tasks' own launches, like theirs
   let saBusy: Promise<void> = Promise.resolve();
   const saThen = (job: () => Promise<void>) => {
-    saBusy = saBusy.then(async () => {
-      while (flying || queue.length) await new Promise((r) => setTimeout(r, 120));
-      await job();
-    });
+    saBusy = saBusy
+      .then(async () => {
+        while (alive && (flying || queue.length)) await new Promise((r) => setTimeout(r, 120));
+        if (!alive) return;
+        await job();
+      })
+      .catch(() => {});
   };
   $effect(() => {
     for (const l of sa.launches) {
@@ -395,7 +399,7 @@
     for (const ev of sa.events) {
       if (ev.n <= chat.played.saEvent) continue;
       chat.played.saEvent = ev.n;
-      const play = () => saCelebrate(ev.id, ev.state);
+      const play = () => { if (alive) saCelebrate(ev.id, ev.state); };
       if (sa.landing.includes(ev.id)) setTimeout(play, 900);
       else requestAnimationFrame(play);
     }

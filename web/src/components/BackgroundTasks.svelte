@@ -24,34 +24,45 @@
   const label = (s: BgTask['status']) => tr(`bg.status.${s}`);
   const finishedCount = $derived(chat.bg.failed + chat.bg.stopped + chat.bg.done);
 
+  let refreshing = false;
+  let alive = true;
+
   async function refresh() {
+    if (refreshing || !alive) return;
+    refreshing = true;
     try {
-      tasks = await api.tasks(chat.runtime.id);
-      error = null;
-    } catch (e) {
-      error = (e as Error).message;
-    } finally {
-      loaded = true;
-    }
-    const targetId = openId;
-    if (targetId) {
       try {
-        const next = await api.taskOutput(chat.runtime.id, targetId);
-        if (openId !== targetId) return;
-        const pinned = !outBox || outBox.scrollHeight - outBox.scrollTop - outBox.clientHeight < 40;
-        out = next;
-        if (pinned) queueMicrotask(() => outBox && (outBox.scrollTop = outBox.scrollHeight));
-      } catch { /* the next poll will retry */ }
+        tasks = await api.tasks(chat.runtime.id);
+        error = null;
+      } catch (e) {
+        error = (e as Error).message;
+      } finally {
+        loaded = true;
+      }
+      if (!alive) return;
+      const targetId = openId;
+      if (targetId) {
+        try {
+          const next = await api.taskOutput(chat.runtime.id, targetId);
+          if (!alive || openId !== targetId) return;
+          const pinned = !outBox || outBox.scrollHeight - outBox.scrollTop - outBox.clientHeight < 40;
+          out = next;
+          if (pinned) queueMicrotask(() => outBox && (outBox.scrollTop = outBox.scrollHeight));
+        } catch { /* the next poll will retry */ }
+      }
+    } finally {
+      refreshing = false;
     }
   }
 
   // Live while the dialog is open: poll, and tick the elapsed time every second.
   $effect(() => {
-    dlg.showModal();
+    alive = true;
+    if (dlg && !dlg.open) dlg.showModal();
     void refresh();
-    const poll = setInterval(refresh, 2000);
+    const poll = setInterval(() => void refresh(), 2000);
     const tick = setInterval(() => (now = Date.now()), 1000);
-    return () => { clearInterval(poll); clearInterval(tick); };
+    return () => { alive = false; clearInterval(poll); clearInterval(tick); };
   });
 
   // Status changes in the status line (a task ended) are worth an immediate refresh.

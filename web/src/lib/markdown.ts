@@ -89,6 +89,12 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     }
     return;
   }
+  if (node.tagName === 'BUTTON') {
+    if (!(node.classList.contains('copy') && node.parentElement?.classList.contains('code-bar'))) {
+      node.remove();
+    }
+    return;
+  }
   if (node.tagName === 'A') {
     node.setAttribute('target', '_blank');
     node.setAttribute('rel', 'noopener noreferrer');
@@ -107,7 +113,7 @@ const clean = (html: string) =>
     ADD_TAGS: ['button'],
     ADD_ATTR: ['data-copy'],
     FORBID_TAGS: ['audio', 'video', 'source', 'picture', 'image'],
-    FORBID_ATTR: ['srcset', 'poster'],
+    FORBID_ATTR: ['srcset', 'poster', 'style', 'background'],
   });
 
 function render(src: string): string {

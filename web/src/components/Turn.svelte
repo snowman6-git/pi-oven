@@ -15,10 +15,11 @@
   import Thinking from './Thinking.svelte';
   import { noticeName } from '../addons/subagents';
   import { batonText } from '../lib/baton';
+  import { restText } from '../lib/rest';
   import BatonLine from './BatonLine.svelte';
   import RestLine from './RestLine.svelte';
 
-  let { item, chat, userIndex, turn }: { item: Item; chat: Chat; userIndex: number; turn: { user: number; end: boolean } } = $props();
+  let { item, chat, userIndex, turn }: { item: Item; chat: Chat; userIndex: number; turn: { user: number; end: boolean; hasImages?: boolean } } = $props();
 
   type Group = { kind: 'text'; text: string; last: boolean } | { kind: 'thinking'; text: string; redacted?: boolean; last: boolean } | { kind: 'tools'; tools: ToolBlock[] };
 
@@ -70,7 +71,7 @@
       const text = item.blocks.flatMap((b) => (b?.type === 'text' ? [b.text] : [])).join('\n\n');
       out.push({ label: t('turn.copyAnswer'), icon: 'copy', disabled: !text, run: () => app.copy(text) });
       if (showBar) out.push({ label: pinned ? t('turn.unpin') : t('turn.pin'), icon: 'pin', disabled: !text, run: togglePin });
-      if (turn.user >= 0) out.push({ label: t('turn.regen'), icon: 'refresh', disabled: chat.running || item.live, run: () => void regenerate(turn.user) });
+      if (turn.user >= 0) out.push({ label: t('turn.regen'), icon: 'refresh', disabled: chat.running || item.live || !!turn.hasImages, run: () => void regenerate(turn.user) });
     } else if (item.kind === 'task') {
       const task = item;
       out.push({ label: t('turn.viewOutput'), icon: 'terminal', run: () => { chat.bgFocus = task.id; chat.bgOpen = true; } });
@@ -79,7 +80,7 @@
       out.push({ label: t('turn.copyCommand'), icon: 'terminal', run: () => app.copy(item.kind === 'bash' ? item.command : '') });
       out.push({ label: t('turn.copyOutput'), icon: 'copy', disabled: !item.output, run: () => app.copy(item.kind === 'bash' ? item.output : '') });
     } else {
-      out.push({ label: S.copy, icon: 'copy', run: () => app.copy(item.kind === 'summary' || item.kind === 'notice' ? item.text : item.kind === 'subagent' ? item.notice.text : item.kind === 'baton' ? batonText(item.note) : '') });
+      out.push({ label: S.copy, icon: 'copy', run: () => app.copy(item.kind === 'summary' || item.kind === 'notice' ? item.text : item.kind === 'subagent' ? item.notice.text : item.kind === 'baton' ? batonText(item.note) : item.kind === 'rest' ? restText(item.note) : '') });
     }
     return out;
   }
@@ -196,7 +197,7 @@
         <div class="acts" role="group" aria-label={t('turn.answerActions')}>
           <div class="bar">
             <button type="button" title={t('turn.copyAnswer')} aria-label={t('turn.copyAnswer')} disabled={!answerText} onclick={() => app.copy(answerText)}><Icon name="copy" size={15} /></button>
-            <button type="button" title={t('turn.regen')} aria-label={t('turn.regen')} disabled={chat.running} onclick={() => regenerate(turn.user)}><Icon name="refresh" size={15} /></button>
+            <button type="button" title={turn.hasImages ? t('turn.noRegenImages') : t('turn.regen')} aria-label={t('turn.regen')} disabled={chat.running || !!turn.hasImages} onclick={() => regenerate(turn.user)}><Icon name="refresh" size={15} /></button>
             <button type="button" title={pinned ? t('turn.unpin') : t('turn.pin')} aria-label={pinned ? t('turn.unpin') : t('turn.pin')} aria-pressed={pinned} class="pin" disabled={!answerText} onclick={togglePin}><Icon name="pin" size={15} /></button>
             {#if item.ts}<time class="when">{clock(item.ts)}{#if item.usage && item.usage.output > 0} · {compactNumber(item.usage.output)}{/if}{#if speedText(item.speed)} · {speedText(item.speed)}{/if}</time>{/if}
           </div>

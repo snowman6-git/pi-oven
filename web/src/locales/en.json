@@ -92,18 +92,19 @@
     "loading": "Loading…"
   },
   "settings": {
+    "group": {
+      "local": "This browser",
+      "server": "Server-wide"
+    },
     "tab": {
-      "view": "General",
-      "theme": "Theme",
-      "chat": "Chat",
-      "pins": "Pins",
+      "theme": "Appearance",
+      "chat": "Chat & input",
       "models": "Models",
       "showcase": "Showcase",
       "server": "Connection",
       "about": "About",
-      "composer": "Message box",
       "auto": "Automation",
-      "accounts": "Accounts"
+      "accounts": "Accounts & limits"
     },
     "theme": {
       "dark": "Dark",
@@ -143,6 +144,10 @@
       },
       "title": "How answers appear",
       "sample": "An answer being written appears like this."
+    },
+    "liveFx": {
+      "title": "How live code writing appears",
+      "sample": "const ready = await connect(url);"
     },
     "title": "Settings",
     "tabsLabel": "Settings sections",

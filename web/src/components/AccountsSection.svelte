@@ -52,13 +52,15 @@
   const label = (a: AccountInfo) => a.email || a.name || a.id.split(':')[1];
   const plan = (p?: string | null) => (p ? p.charAt(0).toUpperCase() + p.slice(1) : '');
 
-  async function act(id: string, run: () => Promise<AccountsView>) {
+  async function act(id: string, run: () => Promise<AccountsView>): Promise<boolean> {
     busy = id;
     try {
       view = await run();
       error = '';
+      return true;
     } catch (e) {
       error = (e as Error).message;
+      return false;
     } finally {
       busy = null;
     }
@@ -97,8 +99,8 @@
     try { await api.loginCancel(); } catch { /* already over */ }
     await load();
   }
-  // other providers Baton Touch may hand over to: the providers pi knows (subscriptions and those in Settings → Models)
-  const models = $derived(app.current?.models ?? []);
+  // other providers Baton Touch may hand over to: the providers pi knows (falls back to any open session)
+  const models = $derived(app.current?.models.length ? app.current.models : (app.chats.find((c) => c.models.length > 0)?.models ?? []));
   const others = $derived([...new Set(models.map((m) => m.provider))]);
   const modelsOf = (p: string) => models.filter((m) => m.provider === p);
   const target = (p: string) => view?.targets.find((t) => t.provider === p);
@@ -142,7 +144,7 @@
                 </span>
               </span>
               {#if !a.current}
-                <button class="btn" type="button" disabled={busy !== null} onclick={() => use(p.provider, a)}>{t('accounts.use')}</button>
+                <button class="btn" type="button" disabled={busy !== null || !!a.limitedUntil} onclick={() => use(p.provider, a)}>{a.limitedUntil ? t('limits.useFull') : t('accounts.use')}</button>
                 <button class="btn quiet" type="button" disabled={busy !== null} aria-label={t('accounts.removeLabel', { who: label(a) })} onclick={() => remove(a)}><Icon name="trash" size={14} /></button>
               {/if}
             </li>
@@ -195,11 +197,11 @@
     <h3>Baton Touch</h3>
     <label class="row">
       <span>{t('accounts.baton')}<small>{t('accounts.batonHint')}</small></span>
-      <input class="switch" type="checkbox" role="switch" checked={view.batonTouch} onchange={(e) => { const on = e.currentTarget.checked; void act('baton', () => api.setBaton({ enabled: on })); }} />
+      <input class="switch" type="checkbox" role="switch" checked={view.batonTouch} onchange={(e) => { const box = e.currentTarget; const on = box.checked; void act('baton', () => api.setBaton({ enabled: on })).then((ok) => { if (!ok) box.checked = !on; }); }} />
     </label>
     <label class="row">
       <span>{t('accounts.cross')}<small>{t('accounts.crossHint')}</small></span>
-      <input class="switch" type="checkbox" role="switch" disabled={!view.batonTouch} checked={view.crossProvider} onchange={(e) => { const on = e.currentTarget.checked; void act('baton', () => api.setBaton({ crossProvider: on })); }} />
+      <input class="switch" type="checkbox" role="switch" disabled={!view.batonTouch} checked={view.crossProvider} onchange={(e) => { const box = e.currentTarget; const on = box.checked; void act('baton', () => api.setBaton({ crossProvider: on })).then((ok) => { if (!ok) box.checked = !on; }); }} />
     </label>
     {#if view.batonTouch && view.crossProvider}
       {#if others.length}
@@ -223,7 +225,7 @@
         <p class="note">{t('accounts.crossOrder')}</p>
         <label class="row">
           <span>{t('accounts.home')}<small>{t('accounts.homeHint')}</small></span>
-          <input class="switch" type="checkbox" role="switch" checked={view.returnHome} onchange={(e) => { const on = e.currentTarget.checked; void act('baton', () => api.setBaton({ returnHome: on })); }} />
+          <input class="switch" type="checkbox" role="switch" checked={view.returnHome} onchange={(e) => { const box = e.currentTarget; const on = box.checked; void act('baton', () => api.setBaton({ returnHome: on })).then((ok) => { if (!ok) box.checked = !on; }); }} />
         </label>
       {:else}
         <p class="note">{t('accounts.crossNoModels')}</p>

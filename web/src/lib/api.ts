@@ -109,7 +109,6 @@ async function send<T>(path: string, init: RequestInit): Promise<T> {
     forget(sent);
     throw new AuthError();
   }
-  if (res.status === 429) throw new AuthError('locked');
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     throw new HttpError(body?.error ?? `${res.status} ${res.statusText}`, res.status, body);
@@ -348,14 +347,14 @@ export const api = {
     auth.token = ((await res.json()) as { token: string | null }).token;
   },
   logout: () => call<void>('/api/logout', { method: 'POST' }),
-  /** One-use ticket for opening a WebSocket (the browser cannot send a header there). */
-  ticket: () => call<{ ticket: string }>('/api/ticket', { method: 'POST' }, BG).then((r) => r.ticket),
+  /** One-use ticket for opening a WebSocket (the browser cannot send a header there). Short timeout so stale mobile TCP pools fail fast. */
+  ticket: () => call<{ ticket: string }>('/api/ticket', { method: 'POST' }, 4_000).then((r) => r.ticket),
   authSessions: () => call<{ current: string | null; sessions: AuthSession[] }>('/api/auth/sessions', {}, BG),
   revokeSession: (id: string) => call<void>(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   wsUrl(id: string, ticket: string) {
     const base = new URL(serverUrl.value || location.origin);
     const proto = base.protocol === 'https:' ? 'wss' : 'ws';
-    return `${proto}://${base.host}/api/runtimes/${id}/ws?ticket=${ticket}`;
+    return `${proto}://${base.host}/api/runtimes/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
   },
 };
 

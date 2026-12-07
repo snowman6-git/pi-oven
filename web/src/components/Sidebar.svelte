@@ -191,7 +191,7 @@
     const was = e.chat?.state?.sessionName || e.session?.name || '';
     if (name === was) return;
     if (e.chat) {
-      if (name) await e.chat.rename(name); // an open session is renamed by its own pi
+      await e.chat.rename(name); // an open session is renamed by its own pi
     } else if (e.session) {
       try {
         await api.renameSession(e.session.path, name);
@@ -258,7 +258,9 @@
     <div class="chats" role="group" aria-label={t('sidebar.openChats')}>
       {#each app.chats as c (c.runtime.id)}
         {@const ttl = c.state?.sessionName || c.title || baseName(c.runtime.cwd)}
-        <button class="chat" class:cur={c.runtime.id === app.currentId} type="button" title={`${showcase.tip('titles', ttl)} (${showcase.tip('paths', baseName(c.runtime.cwd))})`} aria-label={showcase.active('titles') ? t('sidebar.session') : ttl}
+        {@const tipTtl = showcase.tip('titles', ttl)}
+        {@const tipPath = showcase.tip('paths', baseName(c.runtime.cwd))}
+        <button class="chat" class:cur={c.runtime.id === app.currentId} type="button" title={tipTtl && tipPath ? `${tipTtl} (${tipPath})` : (tipTtl ?? tipPath)} aria-label={showcase.active('titles') ? t('sidebar.session') : ttl}
           aria-current={c.runtime.id === app.currentId ? 'true' : undefined} onclick={() => app.select(c.runtime.id)}>
           <span class="ch" data-priv="paths" aria-hidden="true">{Array.from(baseName(c.runtime.cwd))[0]?.toUpperCase() ?? '?'}</span>
           <span class="state" class:run={c.running} class:unseen={c.unseen} class:bg={!c.running && c.bg.running > 0} aria-hidden="true"></span>
@@ -266,7 +268,7 @@
       {/each}
     </div>
     {#if offerShown || upd.running || app.ovenNotice}
-      <button class="icon-btn upd-rail" class:busy={upd.running || app.ovenPhase === 'applying' || app.ovenPhase === 'restarting'} type="button" aria-label={S.updateAvailable} title="{S.updateAvailable}: {updSummary}"
+      <button class="icon-btn upd-rail" class:busy={upd.running || app.ovenPhase === 'applying' || app.ovenPhase === 'restarting'} type="button" aria-label={S.updateAvailable} title={updSummary ? `${S.updateAvailable}: ${updSummary}` : S.updateAvailable}
         onclick={() => { app.toggleSidebarFold(); }}><Icon name="update" size={20} /></button>
     {/if}
     <button class="icon-btn" class:showing={showcase.on} type="button" aria-label={t('sidebar.settings')} title={showcase.on ? t('sidebar.settingsShowcase') : t('sidebar.settings')} onclick={() => app.openSettings(showcase.on ? 'showcase' : undefined)}><Icon name={showcase.on ? 'eyeOff' : 'gear'} size={20} /></button>
@@ -494,7 +496,7 @@
     height: 40px;
   }
   .strip .open {
-    color: var(--heat);
+    color: var(--accent);
   }
   .chats {
     flex: 1;

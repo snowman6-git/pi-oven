@@ -393,6 +393,7 @@ pre,
 /* Showcase mode: elements marked data-priv are blurred when their kind is switched on (the page's data-showcase lists the kinds).
    In the example style their text is overwritten instead (lib/maskdom.ts); form controls and the editor can't be, so they stay blurred. */
 html[data-showcase~='paths']:not([data-showcase-style='example']) [data-priv~='paths'],
+html[data-showcase~='user']:not([data-showcase-style='example']) [data-priv~='user'],
 html[data-showcase~='titles']:not([data-showcase-style='example']) [data-priv~='titles'],
 html[data-showcase~='files']:not([data-showcase-style='example']) [data-priv~='files'],
 html[data-showcase~='secrets']:not([data-showcase-style='example']) [data-priv~='secrets'],
@@ -404,6 +405,8 @@ html[data-showcase~='chat']:not([data-showcase-style='example']) [data-priv~='ch
 }
 html[data-showcase~='paths'][data-showcase-style='example'] :is(input, textarea, .cm-editor)[data-priv~='paths'],
 html[data-showcase~='paths'][data-showcase-style='example'] [data-priv~='paths'] :is(input, textarea, .cm-editor),
+html[data-showcase~='user'][data-showcase-style='example'] :is(input, textarea, .cm-editor)[data-priv~='user'],
+html[data-showcase~='user'][data-showcase-style='example'] [data-priv~='user'] :is(input, textarea, .cm-editor),
 html[data-showcase~='titles'][data-showcase-style='example'] :is(input, textarea, .cm-editor)[data-priv~='titles'],
 html[data-showcase~='titles'][data-showcase-style='example'] [data-priv~='titles'] :is(input, textarea, .cm-editor),
 html[data-showcase~='files'][data-showcase-style='example'] :is(input, textarea, .cm-editor)[data-priv~='files'],
