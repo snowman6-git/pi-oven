@@ -42,6 +42,9 @@
 /A_Runtime_Data/
 /docs/mock/
 /테스트서버.md
+/fix.md
+/fix_list.md
+/릴리즈_방식.md
 /dist/
 /scripts/release.sh
 /scripts/Clua_*.md
