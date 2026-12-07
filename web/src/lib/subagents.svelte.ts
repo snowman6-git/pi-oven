@@ -230,7 +230,7 @@ export class Subagents {
 
   #handOver(toolId: string, key: number | null) {
     if (!this.fresh.includes(toolId)) return;
-    if (!this.host.visible() || this.landing.includes(toolId)) {
+    if (!this.host.visible()) {
       this.dismiss(toolId);
       return;
     }

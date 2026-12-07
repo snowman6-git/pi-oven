@@ -173,9 +173,12 @@
       flies to the notice bubble, and the bubble appears where it lands. The chip leaves the row the moment it collapses,
       so the others close up at once. */
   async function handoff(id: string): Promise<void> {
+    await tick();
     const chip = chipOf(id);
+    const stack = !chip ? stackOf() : null;
     const rect = chip?.getBoundingClientRect();
     const dot = chip?.querySelector('.dot')?.getBoundingClientRect();
+    const stackRect = stack?.getBoundingClientRect();
     const bubble = () => document.querySelector<HTMLElement>(`[data-task-notice="${CSS.escape(id)}"]`);
     // the bubble may be out of view (scrolled up): the ember then heads for the edge of the conversation nearest to it
     const at = (): P | null => {
@@ -196,16 +199,20 @@
         );
       });
     };
-    if (!alive || !layer || !chip || !rect || !dot || !at() || calm() || document.hidden) return arrive();
-    const from = mid(dot);
-    const ghost = chip.cloneNode(true) as HTMLElement;
-    ghost.removeAttribute('data-bg-chip');
-    ghost.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;margin:0;pointer-events:none;transform-origin:${from.x - rect.left}px ${from.y - rect.top}px`;
-    layer.append(ghost);
-    await reflow(() => chat.dismissBg(id));
-    const collapse = ghost.animate([{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(0.06)', opacity: 0 }], { duration: 200, easing: 'ease-in', fill: 'forwards' });
-    await collapse.finished.catch(() => {});
-    ghost.remove();
+    const from = dot ? mid(dot) : stackRect && stackRect.width ? mid(stackRect) : null;
+    if (!alive || !layer || !from || !at() || calm() || document.hidden) return arrive();
+    if (chip && rect) {
+      const ghost = chip.cloneNode(true) as HTMLElement;
+      ghost.removeAttribute('data-bg-chip');
+      ghost.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;margin:0;pointer-events:none;transform-origin:${from.x - rect.left}px ${from.y - rect.top}px`;
+      layer.append(ghost);
+      await reflow(() => chat.dismissBg(id));
+      const collapse = ghost.animate([{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(0.06)', opacity: 0 }], { duration: 200, easing: 'ease-in', fill: 'forwards' });
+      await collapse.finished.catch(() => {});
+      ghost.remove();
+    } else {
+      await reflow(() => chat.dismissBg(id));
+    }
     await ember(from, at, 650, 26);
     arrive();
   }
@@ -337,6 +344,7 @@
   }
   /** A run ended and has somewhere to go in the conversation: its notice (`key`), or (foreground) its own tool row. */
   async function saHandoff(id: string, key: number | null): Promise<void> {
+    await tick();
     const dest = () =>
       key != null ? document.querySelector<HTMLElement>(`[data-sa-notice="${key}"]`) : document.querySelector<HTMLElement>(`[data-tool="${CSS.escape(id)}"] .dot`);
     const at = (): P | null => {

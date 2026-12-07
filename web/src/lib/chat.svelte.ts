@@ -214,8 +214,8 @@ export class Chat {
         const it = subagentItem({ ...rec, timestamp: typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : rec.timestamp });
         if (!it || it.kind !== 'subagent') return null;
         const ids = it.notice.runIds;
-        const dup = this.items.some((i) => i.kind === 'subagent' && (ids.length ? i.notice.runIds.some((r) => ids.includes(r)) : i.notice.text === it.notice.text));
-        if (dup) return null;
+        const dup = this.items.find((i) => i.kind === 'subagent' && (ids.length ? i.notice.runIds.some((r) => ids.includes(r)) : i.notice.text === it.notice.text));
+        if (dup) return dup.key;
         this.items.push(it);
         return it.key;
       },
@@ -319,7 +319,7 @@ export class Chat {
       }
     }
     if (!had) return;
-    if (!this.chatVisible || document.hidden || this.bgLanding.includes(id)) {
+    if (!this.chatVisible || document.hidden) {
       this.dismissBg(id);
       return;
     }
