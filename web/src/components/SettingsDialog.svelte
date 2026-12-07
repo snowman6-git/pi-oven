@@ -788,6 +788,13 @@
     font-size: 12.5px;
     margin: 0;
   }
+  .row small,
+  .textrow small,
+  .cur small {
+    display: block;
+    margin-top: 2px;
+    line-height: 1.45;
+  }
   .sample {
     margin: 12px 0 0;
     padding: 12px 14px;
