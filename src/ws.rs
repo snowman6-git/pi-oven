@@ -190,7 +190,7 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
     if session.as_ref().is_some_and(|s| !app.auth.alive(s)) || *shutdown.borrow() {
         return;
     }
-    let (mut events, replay) = rt.attach();
+    let crate::runtime::Attached { mut events, replay, run_started_at, tool_started_at } = rt.attach();
 
     let hello = serde_json::json!({
         "type": "oven_attached",
@@ -198,6 +198,8 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
         "stderrTail": rt.stderr_tail(),
         "long": rt.long_view(),
         "resume": rt.resume_view(),
+        "runStartedAt": run_started_at,
+        "toolStartedAt": tool_started_at,
     });
     if !send(&mut sock, Message::text(hello.to_string())).await {
         return;

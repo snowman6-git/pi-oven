@@ -47,6 +47,10 @@ pub struct RuntimeInfo {
 #[derive(Default)]
 struct Replay {
     active: bool,
+    /// When the active run started (ms since epoch), so reconnecting or opening in another tab keeps the real elapsed time.
+    run_started_at: Option<u64>,
+    /// Start timestamp (ms since epoch) per currently running tool call id.
+    tool_started_at: HashMap<String, u64>,
     run: Vec<Arc<str>>,
     /// Where in `run` each running tool's latest output update sits: an update carries the whole output so
     /// far, so only the newest one is worth keeping.
@@ -88,9 +92,15 @@ impl Replay {
         if is("agent_start") {
             self.active = true;
             self.clear_run();
+            self.run_started_at = Some(now_ms());
         }
         if self.active {
-            if line.starts_with(TOOL_UPDATE) {
+            if is("tool_execution_start") {
+                if let Some(id) = tool_call_id(line) {
+                    self.tool_started_at.insert(id, now_ms());
+                }
+                self.run.push(line.clone());
+            } else if line.starts_with(TOOL_UPDATE) {
                 match tool_call_id(line) {
                     Some(id) => match self.tool_updates.get(&id) {
                         Some(&i) => self.run[i] = line.clone(),
@@ -104,6 +114,7 @@ impl Replay {
             } else if is("tool_execution_end") {
                 // over: its result comes into the history with its message
                 if let Some(id) = tool_call_id(line) {
+                    self.tool_started_at.remove(&id);
                     let mine = |l: &Arc<str>| (l.starts_with(TOOL_UPDATE) || l.starts_with(r#"{"type":"tool_execution_start""#)) && tool_call_id(l).as_deref() == Some(id.as_str());
                     self.run.retain(|l| !mine(l));
                     self.reindex();
@@ -151,6 +162,8 @@ impl Replay {
     fn clear_run(&mut self) {
         self.run.clear();
         self.tool_updates.clear();
+        self.run_started_at = None;
+        self.tool_started_at.clear();
     }
 
     fn reindex(&mut self) {
@@ -171,6 +184,13 @@ impl Replay {
             self.ui.insert(key, line.clone());
         }
     }
+}
+
+pub struct Attached {
+    pub events: broadcast::Receiver<Arc<str>>,
+    pub replay: Option<String>,
+    pub run_started_at: Option<u64>,
+    pub tool_started_at: HashMap<String, u64>,
 }
 
 pub struct Runtime {
@@ -270,9 +290,9 @@ impl Runtime {
 
     /// Subscribe and snapshot under one lock, so no event is missed or seen twice.
     /// The snapshot is a single JSON frame: `{"type":"oven_replay","events":[...]}`.
-    pub fn attach(&self) -> (broadcast::Receiver<Arc<str>>, Option<String>) {
+    pub fn attach(&self) -> Attached {
         let r = self.replay.lock().unwrap();
-        let rx = self.events.subscribe();
+        let events = self.events.subscribe();
         let parts: Vec<&str> = r
             .ui
             .values()
@@ -280,8 +300,8 @@ impl Runtime {
             .chain(r.dialogs.iter().map(|(_, l)| &**l))
             .chain(r.run.iter().map(|l| &**l))
             .collect();
-        let frame = (!parts.is_empty()).then(|| format!(r#"{{"type":"oven_replay","events":[{}]}}"#, parts.join(",")));
-        (rx, frame)
+        let replay = (!parts.is_empty()).then(|| format!(r#"{{"type":"oven_replay","events":[{}]}}"#, parts.join(",")));
+        Attached { events, replay, run_started_at: r.run_started_at, tool_started_at: r.tool_started_at.clone() }
     }
 
     fn clear_mismatched_wait(&self, new_provider: &str) {

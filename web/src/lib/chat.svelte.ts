@@ -116,8 +116,9 @@ export class Chat {
   state = $state<SessionState | null>(null);
   stats = $state<SessionStats | null>(null);
   running = $state(false);
-  /** When the run under way started, as this page saw it (none after a reload mid-run: the list then shows no clock). */
+  /** When the run under way started (ms since epoch; kept by the server across reloads and reconnects). */
   runSince = $state<number | null>(null);
+  #serverToolStarts: Record<string, number> = {};
   compacting = $state(false);
   retry = $state<string | null>(null);
   /** The 100h mode's place for this session: `at` is when the next try is due, empty while one is under way. */
@@ -1000,6 +1001,8 @@ export class Chat {
         this.stderr = rec.stderrTail ?? [];
         this.#setLong(rec.long);
         this.#setResume(rec.resume);
+        if (typeof rec.runStartedAt === 'number') this.runSince = rec.runStartedAt;
+        this.#serverToolStarts = rec.toolStartedAt && typeof rec.toolStartedAt === 'object' ? rec.toolStartedAt : {};
         break;
       case 'oven_resume':
         this.#setResume(rec.state);
@@ -1061,16 +1064,18 @@ export class Chat {
       case 'agent_start':
         clearTimeout(this.#bgDoneTimer);
         this.#ref = performance.now();
-        if (!this.#sending) this.waitSince = Date.now(); // a message just sent has been waited on since it was sent
+        if (!this.#sending) this.waitSince = this.#replaying ? (this.runSince ?? Date.now()) : Date.now(); // a message just sent has been waited on since it was sent
         this.#sending = false;
         this.running = true;
-        this.runSince = Date.now();
+        // During replay, preserve the server's real runStartedAt so reconnects/reloads don't reset the clock to 0:00.
+        if (!this.#replaying || this.runSince == null) this.runSince = Date.now();
         this.host.changed();
         break;
       case 'agent_settled': {
         const wasRunning = this.running;
         this.running = false;
         this.runSince = null;
+        this.#serverToolStarts = {};
         this.#skipTs = null;
         // pi delivers or drops what was queued before a run settles
         this.queue = { steering: [], followUp: [] };
@@ -1118,7 +1123,13 @@ export class Chat {
 
       case 'tool_execution_start': {
         const t = this.#findTool(rec.toolCallId);
-        if (t) { t.status = 'running'; t.args = rec.args ?? t.args; if (!this.#replaying) t.startedAt = Date.now(); }
+        if (t) {
+          t.status = 'running';
+          t.args = rec.args ?? t.args;
+          const serverStart = this.#serverToolStarts[rec.toolCallId];
+          if (typeof serverStart === 'number') t.startedAt = serverStart;
+          else if (!this.#replaying) t.startedAt = Date.now();
+        }
         if (!this.#replaying) this.sa.started(rec.toolCallId, rec.toolName, rec.args);
         if (/^(bg_(run|delegate)|codemode)/.test(rec.toolName) && !this.#replaying) {
           this.#launching.set(rec.toolCallId, rec.toolName);

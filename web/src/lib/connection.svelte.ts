@@ -13,10 +13,6 @@ const BACKOFF = [150, 350, 750, 1500, 3000];
 const IDLE_PROBE = 20_000;
 /** How long that question may take during normal operation. */
 const PROBE_TIMEOUT = 3500;
-/** How long a wake-up probe may take after returning from background: a healthy socket answers in <200 ms. */
-const WAKE_PROBE_TIMEOUT = 1200;
-/** After being in background this long on mobile, the OS has almost certainly dropped the TCP socket: reconnect immediately. */
-const WAKE_REPLACE_MS = 15_000;
 /** A history answer on its way is not a dead socket: nothing is heard until all of it is in (one frame), which on a
     slow link can take longer than the idle probe allows, and the probe's own answer waits behind it. So no probe
     while one is awaited, up to this long. */
@@ -177,19 +173,20 @@ export class Connection {
     }
   }
 
-  /** The page came back to the front, or the network came back: make sure there is a live connection, now. */
+  /** The page came back to the front, or the network came back: make sure there is a live connection. */
   nudge(awayMs = 0) {
     if (this.#disposed || this.link === 'exited' || this.#stalled) return;
     const ws = this.#ws;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return this.#replace();
     if (ws.readyState === WebSocket.CONNECTING) {
-      if (awayMs >= 3000 || performance.now() - this.#connectStartedAt > 1500) this.#replace();
+      if (awayMs >= 3000 || performance.now() - this.#connectStartedAt > CONNECT_TIMEOUT) this.#replace();
       return;
     }
     if (ws.readyState === WebSocket.OPEN) {
-      if (awayMs >= WAKE_REPLACE_MS) return this.#replace();
-      if (this.#probing && awayMs >= 3000) return this.#replace();
-      if (!this.#awaitingHistory()) void this.#probe(awayMs > 0 ? WAKE_PROBE_TIMEOUT : PROBE_TIMEOUT);
+      // A socket that heard from the server recently is alive: do not tear it down or flash "reconnecting" just
+      // because the user switched tabs for a bit.
+      if (performance.now() - this.#lastRx < IDLE_PROBE) return;
+      if (!this.#awaitingHistory()) void this.#probe(PROBE_TIMEOUT);
     }
   }
 

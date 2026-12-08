@@ -271,9 +271,10 @@ class App {
     }
   }
   /** The server pings every 15 s; a stream silent for longer or after a background sleep may be dead: start a new one. */
-  wakeEvents(awayMs = 0) {
+  wakeEvents(_awayMs = 0) {
     if (this.status !== 'ready') return;
-    if (this.#events && awayMs < 5_000 && Date.now() - this.#heard < 18_000) return;
+    // Server pings every 15 s: if the stream was heard from within 40 s it is still healthy.
+    if (this.#events && Date.now() - this.#heard < 40_000) return;
     this.#events?.abort();
     this.#events = null;
     this.#listen();
