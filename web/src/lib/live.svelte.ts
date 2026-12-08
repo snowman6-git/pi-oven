@@ -4,6 +4,7 @@
 
 import { sessionChanges, type FileChange } from './changes';
 import { draftsOf, inFolder, type Draft } from './composing';
+import { isLiveIgnored } from './settings.svelte';
 import type { Item, ToolBlock } from './transcript';
 
 export interface LiveHost {
@@ -80,6 +81,7 @@ export class Live {
       if (b.composing && b.name !== 'bash' && (!b.partial || /^(path|file_path)$/.test(Object.keys(b.partial).at(-1) ?? 'path'))) continue;
       for (const draft of draftsOf(b.name, b.partial ?? b.args)) {
         const key = this.key(draft.path);
+        if (isLiveIgnored(key)) continue;
         const phase: Phase = b.composing ? 'composing' : b.status === 'pending' ? 'waiting' : this.host.asking(b.name) ? 'ask' : 'running';
         // a shell command goes on after writing the file: what is on the disk is then shown from the disk
         if (draft.shell && phase === 'running' && (this.disk[key]?.at ?? 0) > (b.startedAt ?? 0)) continue;
@@ -104,7 +106,7 @@ export class Live {
   history = $derived.by<string[]>(() => {
     const all = new Set([...Object.keys(this.order), ...this.changes.keys()]);
     const seq = (p: string) => (this.order[p] ?? 0) * 1e6 + (this.changes.get(p)?.lastSeq ?? 0);
-    return [...all].sort((a, b) => seq(b) - seq(a));
+    return [...all].filter((p) => !isLiveIgnored(p)).sort((a, b) => seq(b) - seq(a));
   });
 
   /** Where the newest change is. */
@@ -161,6 +163,10 @@ export class Live {
     const draft = draftsOf(b.name, b.args)[0];
     if (!draft) return;
     const key = this.key(draft.path);
+    if (isLiveIgnored(key)) {
+      this.onDirs?.([key.includes('/') ? key.slice(0, key.lastIndexOf('/')) : '']);
+      return;
+    }
     if (b.status === 'error') {
       clearTimeout(this.#failTimer);
       this.failed = { key, draft, text: b.output.trim().split('\n')[0].slice(0, 200), declined };
@@ -186,7 +192,7 @@ export class Live {
     else this.onDirs?.([...new Set(files.map((f) => (f.p.includes('/') ? f.p.slice(0, f.p.lastIndexOf('/')) : '')))]);
     this.host.reread(more ? null : files.map((f) => f.p));
     const now = Date.now();
-    const list = files.filter((f) => !f.dir && !this.host.savedHere(f.p));
+    const list = files.filter((f) => !f.dir && !this.host.savedHere(f.p) && !isLiveIgnored(f.p));
     const follow = this.host.running() && list.length <= MANY && !more;
     for (const f of list) {
       if (f.k === 'gone') {

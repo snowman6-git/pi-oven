@@ -9,8 +9,28 @@ export type SubagentInfo = 'tree' | 'summary';
 
 const KEY = 'pi-oven.settings';
 
-interface Saved { fx: StreamFx; liveFx: StreamFx; font: FontSize; family: FontFamily; thinkingOpen: boolean; toolImages: ToolImages; metaContext: boolean; metaLimits: boolean; metaLimitText: boolean; extNotices: boolean; subagentView: SubagentView; subagentInfo: SubagentInfo; hideDupAccounts: boolean }
-const defaults: Saved = { fx: 'bounce', liveFx: 'bounce', font: 'normal', family: 'maple', thinkingOpen: true, toolImages: 'always', metaContext: true, metaLimits: true, metaLimitText: true, extNotices: true, subagentView: 'chips', subagentInfo: 'tree', hideDupAccounts: false };
+interface Saved { fx: StreamFx; liveFx: StreamFx; font: FontSize; family: FontFamily; thinkingOpen: boolean; toolImages: ToolImages; metaContext: boolean; metaLimits: boolean; metaLimitText: boolean; extNotices: boolean; subagentView: SubagentView; subagentInfo: SubagentInfo; hideDupAccounts: boolean; liveIgnoreExt: string }
+const defaults: Saved = { fx: 'bounce', liveFx: 'bounce', font: 'normal', family: 'maple', thinkingOpen: true, toolImages: 'always', metaContext: true, metaLimits: true, metaLimitText: true, extNotices: true, subagentView: 'chips', subagentInfo: 'tree', hideDupAccounts: false, liveIgnoreExt: '' };
+
+/** Parse a comma/space-separated extension list (e.g. ".log, *.lock, map") into normalized ".ext" suffixes. */
+export function parseIgnoreExts(raw: string): string[] {
+  const out: string[] = [];
+  for (const part of raw.split(/[\s,;]+/)) {
+    const clean = part.trim().replace(/^\*+/, '').replace(/^\.+/, '').toLowerCase();
+    if (!clean || clean.includes('/')) continue;
+    const ext = `.${clean}`;
+    if (!out.includes(ext)) out.push(ext);
+  }
+  return out;
+}
+
+/** True when `path`'s file name ends with one of the excluded extensions. */
+export function isLiveIgnored(path: string, exts: readonly string[] = settings.liveIgnoreList): boolean {
+  if (!exts.length) return false;
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  const base = (slash >= 0 ? path.slice(slash + 1) : path).toLowerCase();
+  return exts.some((ext) => base.length > ext.length && base.endsWith(ext));
+}
 
 function read(): Saved {
   try {
@@ -22,6 +42,7 @@ function read(): Saved {
     if (v.toolImages !== 'always' && v.toolImages !== 'expanded') v.toolImages = 'always';
     if (v.subagentView !== 'chips' && v.subagentView !== 'tray') v.subagentView = 'chips';
     if (v.subagentInfo !== 'tree' && v.subagentInfo !== 'summary') v.subagentInfo = 'tree';
+    if (typeof v.liveIgnoreExt !== 'string') v.liveIgnoreExt = '';
     return v;
   } catch { return defaults; }
 }
@@ -45,6 +66,9 @@ class Settings {
   get subagentInfo() { return this.#s.subagentInfo; }
   /** The info tab shows only the account in use for each provider (its card refills when the account changes). */
   get hideDupAccounts() { return this.#s.hideDupAccounts === true; }
+  /** Comma/space-separated extensions excluded from the files tab's live change marks and auto-follow. */
+  get liveIgnoreExt() { return this.#s.liveIgnoreExt; }
+  liveIgnoreList = $derived(parseIgnoreExts(this.#s.liveIgnoreExt));
 
   set<K extends keyof Saved>(key: K, value: Saved[K]) {
     this.#s[key] = value;

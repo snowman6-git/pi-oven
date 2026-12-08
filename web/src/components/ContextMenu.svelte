@@ -28,7 +28,8 @@
     });
   });
 
-  // Anything that moves the page under the menu, or leaves it, dismisses it.
+  // User actions that move the page under the menu, or leave it, dismiss it.
+  // Programmatic scroll events (e.g. transcript auto-follow while streaming) are ignored so the menu stays open.
   $effect(() => {
     if (!menu.open) return;
     const hide = () => menu.hide();
@@ -36,14 +37,12 @@
     addEventListener('pointerdown', away, true);
     addEventListener('keydown', onkeydown, true);
     addEventListener('wheel', hide, { capture: true, passive: true });
-    addEventListener('scroll', hide, true);
     addEventListener('resize', hide);
     addEventListener('blur', hide);
     return () => {
       removeEventListener('pointerdown', away, true);
       removeEventListener('keydown', onkeydown, true);
       removeEventListener('wheel', hide, true);
-      removeEventListener('scroll', hide, true);
       removeEventListener('resize', hide);
       removeEventListener('blur', hide);
     };

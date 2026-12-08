@@ -199,6 +199,27 @@
     ruleError = pinRules.add(ruleName, rulePattern);
     if (!ruleError) ruleName = rulePattern = '';
   }
+  let extInput = $state('');
+  function addExts(raw = extInput) {
+    const incoming = raw.split(/[\s,;]+/).map((p) => p.trim().replace(/^\*+/, '').replace(/^\.+/, '').toLowerCase()).filter((p) => p && !p.includes('/')).map((p) => `.${p}`);
+    if (!incoming.length) { extInput = ''; return; }
+    const next = [...settings.liveIgnoreList];
+    for (const ext of incoming) if (!next.includes(ext)) next.push(ext);
+    settings.set('liveIgnoreExt', next.join(', '));
+    extInput = '';
+  }
+  function removeExt(ext: string) {
+    settings.set('liveIgnoreExt', settings.liveIgnoreList.filter((x) => x !== ext).join(', '));
+  }
+  function onExtKey(e: KeyboardEvent) {
+    if (e.isComposing) return;
+    if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      addExts();
+    } else if (e.key === 'Backspace' && !extInput && settings.liveIgnoreList.length) {
+      removeExt(settings.liveIgnoreList[settings.liveIgnoreList.length - 1]);
+    }
+  }
 
   // An address nothing answers on is not applied: the page would only come back to the "cannot connect" screen.
   async function saveServer() {
@@ -421,6 +442,29 @@
           <button class="btn" type="submit">{t('settings.pins.add')}</button>
         </form>
         {#if ruleError}<p class="note err" role="alert">{ruleError}</p>{/if}
+      </section>
+      <section>
+        <h3>{t('settings.liveWatch.title')}</h3>
+        <p class="note">{t('settings.liveWatch.ignoreExtHint')}</p>
+        {#if settings.liveIgnoreList.length}
+          <div class="extchips" role="list" aria-label={t('settings.liveWatch.ignoreExt')}>
+            {#each settings.liveIgnoreList as ext (ext)}
+              <span class="extchip mono" role="listitem">
+                {ext}
+                <button type="button" aria-label={t('settings.liveWatch.removeLabel', { ext })} onclick={() => removeExt(ext)}><Icon name="x" size={12} /></button>
+              </span>
+            {/each}
+          </div>
+        {/if}
+        <form class="extadd" onsubmit={(e) => { e.preventDefault(); addExts(); }}>
+          <input class="field mono" type="text" maxlength="200" spellcheck="false" autocomplete="off"
+            bind:value={extInput}
+            placeholder={t('settings.liveWatch.ignoreExtPlaceholder')}
+            aria-label={t('settings.liveWatch.ignoreExt')}
+            onkeydown={onExtKey}
+            onblur={() => { if (extInput.trim()) addExts(); }} />
+          <button class="btn" type="submit">{t('settings.liveWatch.add')}</button>
+        </form>
       </section>
       {:else if tab === 'auto'}
       <section>
@@ -930,9 +974,56 @@
     margin-top: 10px;
     font-size: 14px;
   }
+  .textrow .seg {
+    justify-self: start;
+  }
   .textrow .field {
     width: 100%;
     box-sizing: border-box;
+  }
+  .extchips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .extchip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 6px 3px 9px;
+    font-size: 12.5px;
+    color: var(--ink);
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-radius: 7px;
+  }
+  .extchip button {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    color: var(--ink-3);
+  }
+  @media (hover: hover) {
+    .extchip button:hover {
+      color: var(--ink);
+      background: var(--paper-sunk);
+    }
+  }
+  .extadd {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .extadd .field {
+    flex: 1;
+    min-width: 0;
+  }
+  .extadd .btn {
+    flex: none;
+    white-space: nowrap;
   }
   .textrow .sub {
     display: block;

@@ -156,6 +156,14 @@
     "thinkNotify": "Thinking and notifications",
     "thinkingOpen": "Show thinking expanded while it is written",
     "notify": "Notify me of finished work and questions when I am elsewhere",
+    "liveWatch": {
+      "title": "Live file changes",
+      "ignoreExt": "Excluded extensions",
+      "ignoreExtHint": "Extensions to skip in the Files tab's live change marks and auto-follow. Press comma or Enter to add; the file tree itself still updates.",
+      "ignoreExtPlaceholder": ".log, .lock, .map",
+      "add": "Add",
+      "removeLabel": "Remove {ext}"
+    },
     "pins": {
       "title": "Pin rules (regex)",
       "note": "Besides the addresses and tokens the Pin tab finds on its own, add values you want found as regular expressions. With a group <code>( )</code> only the first group is pinned, otherwise the whole match. Found values are hidden like tokens (the eye icon shows them), and with Showcase \"Tokens, passwords, API keys\" on they are hidden in the chat too. Saved in this browser only.",
