@@ -4,13 +4,16 @@
  * Reads `auto-compact.json` at every compaction so open sessions follow changes at once:
  * - `mode: "default"` (the default): when `model` is chosen, summarizes with that model using serialized text; when no
  *   model is chosen, leaves compaction to pi's built-in flow.
- * - `mode: "last_page"`: keeps the live session's exact `systemPrompt`, `tools`, and `messages` prefix intact and
- *   appends a single user prompt asking for a plain-text summary (no tool calls), preserving `sessionId` and cache
- *   retention so local KV-prefix caches and prompt caching hit ~99.9%. Falls back safely to default compaction if a
- *   different summary model is configured, the context window cannot fit the reply, or the call fails / returns no text.
+ * - `mode: "last_page"`: snapshots the exact post-transform transcript (`context_with_system`, which already holds the
+ *   leading `role: "system"` prompt + tool declarations and all `context` hook transforms) from the last live turn,
+ *   appends only the new messages finished after that snapshot plus a single plain-text summary `user` prompt, and
+ *   calls `complete(model, { messages }, ...)` WITHOUT re-passing `systemPrompt`/`tools` (which would duplicate the
+ *   leading system message and break the KV prefix at token 0). Falls back safely to default compaction if no matching
+ *   snapshot exists, a different summary model is configured, the context window cannot fit the reply, or the call
+ *   fails / returns no text.
  */
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
-import { buildSessionContext, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import { readFileSync } from "node:fs";
 
@@ -19,6 +22,13 @@ const MAX_OUTPUT = 8192;
 
 type CompactMode = "default" | "last_page";
 type CompactConfig = { mode: CompactMode; model: string | null };
+
+type TurnSnapshot = {
+	sessionId: string;
+	modelId: string;
+	/** Exact LLM-ready messages sent on the last live turn (includes leading system message + tools). */
+	messages: ReturnType<typeof convertToLlm>;
+};
 
 /** Read compaction mode and optional summary model ("provider/modelId") from auto-compact.json. */
 function readConfig(): CompactConfig {
@@ -79,6 +89,12 @@ function extractText(content: readonly { type: string; text?: string }[]): strin
 		.join("\n");
 }
 
+function hasUnresolvedToolCall(msg: unknown): boolean {
+	if (!msg || typeof msg !== "object") return false;
+	const m = msg as { role?: string; content?: unknown };
+	return m.role === "assistant" && Array.isArray(m.content) && m.content.some((c: any) => c?.type === "toolCall");
+}
+
 async function runSerializedCompact(want: string, event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
 	const { preparation, signal, customInstructions } = event;
 	const back = (why: string) => {
@@ -120,14 +136,25 @@ async function runSerializedCompact(want: string, event: SessionBeforeCompactEve
 	}
 }
 
-async function runLastPageCompact(pi: ExtensionAPI, event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
-	const { preparation, branchEntries, signal, customInstructions } = event;
+async function runLastPageCompact(
+	snapshot: TurnSnapshot | null,
+	tail: unknown[],
+	event: SessionBeforeCompactEvent,
+	ctx: ExtensionContext,
+) {
+	const { preparation, signal, customInstructions } = event;
 	const back = (why: string) => {
 		if (!signal.aborted) ctx.ui.notify(`LastPage compaction: ${why}; using the default compaction`, "warning");
 		return undefined;
 	};
 	const model = ctx.model;
 	if (!model) return back("no active model");
+
+	const sessionId = ctx.sessionManager.getSessionId();
+	const modelId = `${model.provider}/${model.id}`;
+	if (!snapshot || snapshot.sessionId !== sessionId || snapshot.modelId !== modelId || !snapshot.messages.length) {
+		return back("no matching live prefix snapshot yet");
+	}
 
 	const maxTokens = Math.min(MAX_OUTPUT, model.maxTokens && model.maxTokens > 0 ? model.maxTokens : MAX_OUTPUT);
 	const { firstKeptEntryId, tokensBefore, fileOps } = preparation;
@@ -136,32 +163,31 @@ async function runLastPageCompact(pi: ExtensionAPI, event: SessionBeforeCompactE
 	}
 
 	try {
-		const systemPrompt = ctx.getSystemPrompt();
-		const allByName = new Map(pi.getAllTools().map((t) => [t.name, t]));
-		const tools = pi
-			.getActiveTools()
-			.map((name) => allByName.get(name))
-			.filter((t): t is NonNullable<typeof t> => !!t)
-			.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
-
-		const history = convertToLlm(buildSessionContext(branchEntries).messages);
-		if (!history.length) return back("no conversation messages");
+		const tailLlm = convertToLlm(tail as any);
+		// If the last message in the tail is an assistant toolCall with no toolResult yet (e.g. aborted mid-tool),
+		// drop it so providers don't reject a dangling tool call.
+		if (tailLlm.length && hasUnresolvedToolCall(tailLlm[tailLlm.length - 1])) {
+			tailLlm.pop();
+		}
 
 		const focus = customInstructions?.trim() ? `\n\nAdditional focus: ${customInstructions.trim()}` : "";
 		const prompt = `${LAST_PAGE_INSTRUCTIONS}${focus}`;
+		// Pass ONLY `{ messages }`: snapshot.messages[0] is already the live leading `role: "system"` message
+		// carrying the exact system prompt and tool declarations, so normalizeContext() leaves the prefix untouched.
 		const messages = [
-			...history,
+			...snapshot.messages,
+			...tailLlm,
 			{ role: "user" as const, content: [{ type: "text" as const, text: prompt }], timestamp: Date.now() },
 		];
 
 		const cacheRetention = sessionCacheRetention();
 		const response = await ctx.modelRegistry.complete(
 			model,
-			{ systemPrompt, tools, messages },
+			{ messages },
 			{
 				maxTokens,
 				signal,
-				sessionId: ctx.sessionManager.getSessionId(),
+				sessionId,
 				...(cacheRetention ? { cacheRetention } : {}),
 			},
 		);
@@ -181,6 +207,50 @@ async function runLastPageCompact(pi: ExtensionAPI, event: SessionBeforeCompactE
 }
 
 export default function (pi: ExtensionAPI) {
+	let lastSnapshot: TurnSnapshot | null = null;
+	let tailMessages: unknown[] = [];
+
+	const resetSnapshot = () => {
+		lastSnapshot = null;
+		tailMessages = [];
+	};
+
+	pi.on("session_start", resetSnapshot);
+	pi.on("session_tree", resetSnapshot);
+	pi.on("session_compact", resetSnapshot);
+
+	// Capture the exact post-transform transcript (leading system message + tools + filtered messages) right before
+	// each live LLM call so LastPage compaction reuses the exact same byte/token prefix from token 0.
+	pi.on("context_with_system", (event, ctx) => {
+		if (!ctx.model) return undefined;
+		try {
+			lastSnapshot = {
+				sessionId: ctx.sessionManager.getSessionId(),
+				modelId: `${ctx.model.provider}/${ctx.model.id}`,
+				messages: structuredClone(convertToLlm(event.messages)),
+			};
+			tailMessages = [];
+		} catch {
+			resetSnapshot();
+		}
+		return undefined;
+	});
+
+	// Record valid messages completed after the last snapshot (typically the final assistant reply of that turn).
+	pi.on("message_end", (event) => {
+		if (!lastSnapshot) return;
+		const m = event.message as any;
+		if (!m || typeof m !== "object") return;
+		if (m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")) return;
+		if (m.role === "assistant" || m.role === "toolResult") {
+			try {
+				tailMessages.push(structuredClone(m));
+			} catch {
+				// ignore non-cloneable custom payloads
+			}
+		}
+	});
+
 	pi.on("session_before_compact", async (event, ctx) => {
 		const { mode, model: want } = readConfig();
 		if (mode === "last_page") {
@@ -194,7 +264,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				return runSerializedCompact(want, event, ctx);
 			}
-			return runLastPageCompact(pi, event, ctx);
+			return runLastPageCompact(lastSnapshot, tailMessages, event, ctx);
 		}
 		if (!want) return;
 		return runSerializedCompact(want, event, ctx);
