@@ -176,7 +176,7 @@ fn who_openai(cred: &Value) -> Option<Who> {
 
 /// Claude: ask its profile (the token is fresh: pi just printed it).
 async fn who_anthropic(token: &str) -> Option<Who> {
-    let (code, body) = crate::usage::get(PROFILE, &format!("Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n")).await.ok()?;
+    let (code, body, _) = crate::usage::get(PROFILE, &format!("Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n")).await.ok()?;
     if code != 200 {
         return None;
     }
@@ -314,8 +314,11 @@ pub struct Accounts {
     /// The plan numbers of the accounts not in use: account id → (numbers, when they were asked). Kept in a file
     /// (`account-limits.json`), so a restart does not leave Baton Touch with guesses.
     others: std::sync::Mutex<std::collections::BTreeMap<String, (crate::limits::Entry, u64)>>,
-    /// Accounts not in use whose numbers were last asked for (account id → when), so they are asked at most every 5 min.
+    /// Accounts not in use whose numbers were last asked for (account id → when), so they are asked at most every 5 min
+    /// (15 min for Claude).
     asked: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Per-provider quiet-until timestamp for background polling of inactive accounts (after HTTP 429).
+    others_quiet: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
     login: Arc<tokio::sync::Mutex<Option<Login>>>,
     login_seq: std::sync::atomic::AtomicU64,
     /// Account changes, for every session's page: the account in use is one for all of them (`auth.json`).
@@ -633,10 +636,12 @@ impl Accounts {
         self.others.lock().unwrap().values().flat_map(|(e, _)| e.windows.iter()).filter_map(|w| w.reset_at).filter(|t| *t > after).min()
     }
 
-    /// Ask for the plan numbers of the saved accounts not in use, each at most every 5 minutes. A token close to
-    /// expiry is refreshed by pi in a folder of its own, and the refreshed sign-in is kept.
-    pub async fn poll_others(&self, pi_bin: &str) {
-        const GAP: u64 = 5 * 60_000;
+    /// Ask for the plan numbers of the saved accounts not in use, each at most every 5 minutes (15 minutes for Claude).
+    /// A token close to expiry is refreshed by pi in a folder of its own, and the refreshed sign-in is kept.
+    pub async fn poll_others(&self, pi_bin: &str, usage: &crate::usage::Usage) {
+        const GAP_CHATGPT: u64 = 5 * 60_000;
+        const GAP_CLAUDE: u64 = 15 * 60_000;
+        const QUIET_DEFAULT_MS: u64 = 15 * 60_000;
         // just started: find out which accounts are in use first
         if self.current.lock().unwrap().is_empty() && read_store().accounts.len() > 1 {
             let _one = self.busy.lock().await;
@@ -651,19 +656,35 @@ impl Accounts {
             .accounts
             .into_iter()
             .filter(|a| current.get(&a.provider).is_some_and(|c| *c != a.id))
+            .filter(|a| !usage.is_quiet(&a.provider, now) && self.others_quiet.lock().unwrap().get(&a.provider).is_none_or(|&q| now >= q))
             .filter(|a| {
+                let gap = if a.provider == "anthropic" { GAP_CLAUDE } else { GAP_CHATGPT };
                 let last = self.asked.lock().unwrap().get(&a.id).copied();
                 // a window it had has reset since: what it says now matters, gap or not
                 let reset = self.others.lock().unwrap().get(&a.id).is_some_and(|(e, _)| e.windows.iter().any(|w| w.reset_at.is_some_and(|t| t <= now && last.is_none_or(|l| l < t))));
-                reset || last.is_none_or(|t| now.saturating_sub(t) >= GAP)
+                reset || last.is_none_or(|t| now.saturating_sub(t) >= gap)
             })
             .collect();
+        let mut throttled: std::collections::BTreeSet<String> = Default::default();
         for a in due {
+            if throttled.contains(&a.provider) {
+                continue;
+            }
             self.asked.lock().unwrap().insert(a.id.clone(), now);
             let Some(token) = self.token_of(pi_bin, &a).await else { continue };
             let asked = if a.provider == "openai-codex" { crate::usage::chatgpt::ask_with(&token, now).await } else { crate::usage::claude::ask_with(&token).await };
-            if let crate::usage::Asked::Got(e) = asked {
-                self.keep_numbers(&a.id, e, now);
+            match asked {
+                crate::usage::Asked::Got(e) => {
+                    self.others_quiet.lock().unwrap().remove(&a.provider);
+                    self.keep_numbers(&a.id, e, now);
+                }
+                crate::usage::Asked::TooMany(retry_ms) => {
+                    let wait = retry_ms.unwrap_or(QUIET_DEFAULT_MS).clamp(60_000, 30 * 60_000);
+                    self.others_quiet.lock().unwrap().insert(a.provider.clone(), now_ms() + wait);
+                    throttled.insert(a.provider.clone());
+                    tracing::info!("usage: {} (inactive account) said too many requests; pausing for {} minutes", a.provider, wait.div_ceil(60_000));
+                }
+                _ => {}
             }
         }
     }

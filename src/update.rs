@@ -92,7 +92,7 @@ impl Updates {
         let (me, bin) = (self.clone(), pi_bin.to_owned());
         tokio::spawn(async move {
             let (cur, latest) = tokio::join!(crate::about::pi_version(&bin), async {
-                let (code, body) = crate::usage::get(LATEST_PI, "").await.ok()?;
+                let (code, body, _) = crate::usage::get(LATEST_PI, "").await.ok()?;
                 let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200)?;
                 v["version"].as_str().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty() && s.len() < 40 && !s.contains(char::is_whitespace))
             });

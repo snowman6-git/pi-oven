@@ -227,6 +227,7 @@ impl Limits {
                 r.remove(&e.provider);
             }
         }
+        let provider = e.provider.clone();
         {
             let mut map = self.map.lock().unwrap();
             let old = map.get(&e.provider);
@@ -250,6 +251,8 @@ impl Limits {
             }
             map.insert(e.provider.clone(), e);
         }
+        // fresh numbers (including from response headers) clear any previous poll problem for this provider
+        self.problems.lock().unwrap().remove(&provider);
         self.save();
     }
 

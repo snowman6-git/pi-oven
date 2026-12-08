@@ -86,7 +86,7 @@ pub async fn ask_with(token: &str, now: u64) -> Asked {
     }
     let headers = format!("Authorization: Bearer {token}\nchatgpt-account-id: {account}\n");
     match super::get(USAGE, &headers).await {
-        Ok((200, body)) => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| entry_from(&v, now)) {
+        Ok((200, body, _)) => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| entry_from(&v, now)) {
             Some(mut e) => {
                 if e.resets.unwrap_or(0) > 0 {
                     e.reset_kinds = credit_kinds(&token, &account).await;
@@ -95,8 +95,8 @@ pub async fn ask_with(token: &str, now: u64) -> Asked {
             }
             None => Asked::Failed("usage: no limits in the answer".into()),
         },
-        Ok((429, _)) => Asked::TooMany,
-        Ok((c, _)) => Asked::Failed(format!("usage: HTTP {c}")),
+        Ok((429, _, retry)) => Asked::TooMany(retry),
+        Ok((c, _, _)) => Asked::Failed(format!("usage: HTTP {c}")),
         Err(e) => Asked::Failed(e),
     }
 }
@@ -123,7 +123,7 @@ pub fn credit_kind(c: &serde_json::Value) -> String {
 
 pub async fn credit_kinds(token: &str, account: &str) -> Vec<String> {
     match super::get(CREDITS, &format!("Authorization: Bearer {token}\nchatgpt-account-id: {account}\n")).await {
-        Ok((200, body)) => serde_json::from_str::<serde_json::Value>(&body)
+        Ok((200, body, _)) => serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v["credits"].as_array().cloned())
             .map(|a| a.iter().map(credit_kind).collect())
@@ -152,8 +152,8 @@ pub async fn recommended(pi_bin: &str) -> Result<std::collections::BTreeMap<Stri
         return Err("unexpected account id".into());
     }
     match super::get(MODELS, &format!("Authorization: Bearer {token}\nchatgpt-account-id: {account}\n")).await? {
-        (200, body) => serde_json::from_str::<serde_json::Value>(&body).map(|v| recommended_from(&v)).map_err(|e| e.to_string()),
-        (c, _) => Err(format!("models: HTTP {c}")),
+        (200, body, _) => serde_json::from_str::<serde_json::Value>(&body).map(|v| recommended_from(&v)).map_err(|e| e.to_string()),
+        (c, _, _) => Err(format!("models: HTTP {c}")),
     }
 }
 

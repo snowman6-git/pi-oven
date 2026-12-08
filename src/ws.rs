@@ -185,8 +185,9 @@ async fn changed(rx: &mut Option<tokio::sync::broadcast::Receiver<Arc<str>>>) ->
 
 async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>, session: Option<String>) {
     let mut revoked = app.auth.revoked();
+    let mut shutdown = app.shutdown.clone();
     // ended between the guard and here: the notice above came too late for this socket
-    if session.as_ref().is_some_and(|s| !app.auth.alive(s)) {
+    if session.as_ref().is_some_and(|s| !app.auth.alive(s)) || *shutdown.borrow() {
         return;
     }
     let (mut events, replay) = rt.attach();
@@ -324,6 +325,12 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
             },
             _ = ping.tick() => {
                 if !send(&mut sock, Message::Ping(Vec::new().into())).await { break }
+            },
+            _ = shutdown.changed(), if !*shutdown.borrow() => {
+                if *shutdown.borrow() {
+                    let _ = send(&mut sock, Message::Close(None)).await;
+                    break;
+                }
             }
         }
     }

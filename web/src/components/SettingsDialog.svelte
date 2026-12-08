@@ -465,6 +465,14 @@
             <span>{t('compact.keep.name')}<small class="sub">{t('compact.keep.hint')}</small></span>
             <PresetInput bind:value={keepStr} presets={keepPresets} label={t('compact.keep.name')} onchange={saveKeep} />
           </div>
+          <div class="textrow">
+            <span>{t('compact.mode.name')}<small class="sub">{t(ac.mode === 'last_page' ? 'compact.mode.lastPageHint' : 'compact.mode.defaultHint')}</small></span>
+            <div class="seg" role="radiogroup" aria-label={t('compact.mode.name')}>
+              {#each (['default', 'last_page'] as const) as m (m)}
+                <button type="button" role="radio" aria-checked={ac.mode === m} class:on={ac.mode === m} onclick={() => saveAc({ mode: m })}>{t(m === 'last_page' ? 'compact.mode.lastPage' : 'compact.mode.default')}</button>
+              {/each}
+            </div>
+          </div>
           <label class="textrow">
             <span>{t('compact.model.name')}<small class="sub">{t('compact.model.hint')}</small></span>
             <select class="field" value={ac.model ?? ''} onchange={(e) => saveAc({ model: e.currentTarget.value || null })}>
@@ -477,6 +485,7 @@
               {/each}
             </select>
           </label>
+          {#if ac.mode === 'last_page' && ac.model}<p class="note">{t('compact.mode.modelFallback')}</p>{/if}
         {/if}
         {#if acError}<p class="note err">{acError}</p>{/if}
       </section>

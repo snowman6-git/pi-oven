@@ -45,11 +45,19 @@ pub(crate) async fn token(pi_bin: &str, provider: &str) -> Result<Option<String>
     Ok(Some(t))
 }
 
+/// Parse a numeric `Retry-After` header (seconds) into milliseconds.
+pub fn parse_retry_after(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok().filter(|&secs| secs > 0).map(|secs| secs.saturating_mul(1000))
+}
+
 /// GET `url` with `headers` ("Name: value" lines) given on curl's standard input, never on its command line (where
-/// `ps` would show a token). Returns the status and the body.
-pub(crate) async fn get(url: &str, headers: &str) -> Result<(u16, String), String> {
+/// `ps` would show a token). Returns the status, the body, and an optional `Retry-After` delay in milliseconds.
+pub(crate) async fn get(url: &str, headers: &str) -> Result<(u16, String, Option<u64>), String> {
     let mut child = Command::new("curl")
-        .args(["-sS", "--proto", "=https", "--max-time", "20", "-H", "@-", "-H", "Accept: application/json", "-H", "User-Agent: pi-oven", "-w", "\n%{http_code}", url])
+        .args([
+            "-sS", "--proto", "=https", "--max-time", "20", "-H", "@-", "-H", "Accept: application/json",
+            "-H", "User-Agent: pi-oven", "-w", "\n%{http_code}\n%header{retry-after}", url,
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -61,41 +69,60 @@ pub(crate) async fn get(url: &str, headers: &str) -> Result<(u16, String), Strin
     }
     let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    let (rest, retry_raw) = text.rsplit_once('\n').unwrap_or((text.as_str(), ""));
+    let (body, code) = rest.rsplit_once('\n').unwrap_or(("", rest));
     match code.trim().parse::<u16>().unwrap_or(0) {
         0 => Err(format!("usage: {}", String::from_utf8_lossy(&out.stderr).trim())),
-        c => Ok((c, body.to_owned())),
+        c => Ok((c, body.to_owned(), parse_retry_after(retry_raw))),
     }
 }
 
-/// The least time between two questions when nothing is wrong.
+/// The least time between two questions when nothing is wrong (ChatGPT).
 const MIN_GAP_MS: u64 = 60_000;
+/// Claude's `/api/oauth/usage` is strictly rate-limited; replies already bring the numbers in response headers, so
+/// direct polls are spaced further apart unless forced (after a limit error or a window reset).
+const MIN_GAP_CLAUDE_MS: u64 = 10 * 60_000;
 /// Right after a usage-limit error the numbers matter at once, but not more often than this.
 const MIN_GAP_FORCED_MS: u64 = 15_000;
 const BACKOFF_MAX_MS: u64 = 30 * 60_000;
-const TOO_MANY_MS: u64 = 15 * 60_000;
+const TOO_MANY_BASE_MS: u64 = 5 * 60_000;
 
 /// What one question came back with.
 pub enum Asked {
     Got(Entry),
     NoSignIn,
-    TooMany,
+    /// HTTP 429, with the server's `Retry-After` in ms if present.
+    TooMany(Option<u64>),
     Failed(String),
 }
 
 /// One provider's pacing: when it was last asked, and how long to keep quiet after failures.
-#[derive(Default)]
 pub struct Gate {
+    min_gap_ms: u64,
     last: AtomicU64,
     /// No question before this time (after failures, or a 429).
     quiet_until: AtomicU64,
     failures: AtomicU32,
 }
 
+impl Default for Gate {
+    fn default() -> Self {
+        Self::new(MIN_GAP_MS)
+    }
+}
+
 impl Gate {
+    pub fn new(min_gap_ms: u64) -> Self {
+        Self { min_gap_ms, last: AtomicU64::new(0), quiet_until: AtomicU64::new(0), failures: AtomicU32::new(0) }
+    }
+
+    pub fn is_quiet(&self, now: u64) -> bool {
+        now < self.quiet_until.load(Ordering::Relaxed)
+    }
+
     /// May a question go out now? `forced`: right after a usage-limit error.
     pub fn may_ask(&self, now: u64, forced: bool) -> bool {
-        let gap = if forced { MIN_GAP_FORCED_MS } else { MIN_GAP_MS };
+        let gap = if forced { MIN_GAP_FORCED_MS } else { self.min_gap_ms };
         now >= self.quiet_until.load(Ordering::Relaxed) && now.saturating_sub(self.last.load(Ordering::Relaxed)) >= gap
     }
 
@@ -111,9 +138,13 @@ impl Gate {
                 self.failures.store(0, Ordering::Relaxed);
                 self.quiet_until.store(0, Ordering::Relaxed);
             }
-            Asked::TooMany => {
-                self.failures.fetch_add(1, Ordering::Relaxed);
-                self.quiet_until.store(now + TOO_MANY_MS, Ordering::Relaxed);
+            Asked::TooMany(retry_ms) => {
+                let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+                let wait = match retry_ms {
+                    Some(ms) => (*ms).clamp(MIN_GAP_MS, BACKOFF_MAX_MS),
+                    None => (TOO_MANY_BASE_MS << n.saturating_sub(1).min(3)).min(BACKOFF_MAX_MS),
+                };
+                self.quiet_until.store(now + wait, Ordering::Relaxed);
             }
             Asked::Failed(_) => {
                 let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -136,7 +167,13 @@ pub struct Usage {
 impl Default for Usage {
     fn default() -> Self {
         let off = std::fs::read_to_string(crate::config::cache_dir().join("usage-poll")).is_ok_and(|v| v.trim() == "off");
-        Self { on: AtomicBool::new(!off), chatgpt: Gate::default(), claude: Gate::default(), busy: Default::default(), recommended: Default::default() }
+        Self {
+            on: AtomicBool::new(!off),
+            chatgpt: Gate::new(MIN_GAP_MS),
+            claude: Gate::new(MIN_GAP_CLAUDE_MS),
+            busy: Default::default(),
+            recommended: Default::default(),
+        }
     }
 }
 
@@ -152,6 +189,15 @@ impl Usage {
             chatgpt::PROVIDER => self.chatgpt.reset(),
             claude::PROVIDER => self.claude.reset(),
             _ => {}
+        }
+    }
+
+    /// Whether `provider` is currently in a failure/429 quiet window.
+    pub fn is_quiet(&self, provider: &str, now: u64) -> bool {
+        match provider {
+            chatgpt::PROVIDER => self.chatgpt.is_quiet(now),
+            claude::PROVIDER => self.claude.is_quiet(now),
+            _ => false,
         }
     }
 
@@ -173,9 +219,19 @@ impl Usage {
             if !gate.may_ask(now, forced) {
                 continue;
             }
+            // If fresh numbers arrived recently (e.g. from Claude's response headers) and no window has passed its
+            // reset time, skip hitting the rate-limited usage endpoint unless forced.
+            if !forced
+                && limits.entry(id).is_some_and(|e| {
+                    now.saturating_sub(e.at) < gate.min_gap_ms && !e.windows.iter().any(|w| w.reset_at.is_some_and(|t| t <= now))
+                })
+            {
+                continue;
+            }
             gate.last.store(now, Ordering::Relaxed);
             let asked = if id == chatgpt::PROVIDER { chatgpt::ask(pi_bin, now).await } else { claude::ask(pi_bin).await };
-            gate.note(&asked, now_ms());
+            let after = now_ms();
+            gate.note(&asked, after);
             crate::events::changed("limits"); // new numbers, or why there are none
             let next = gate.quiet_until.load(Ordering::Relaxed);
             match asked {
@@ -185,8 +241,9 @@ impl Usage {
                     fresh = true;
                 }
                 Asked::NoSignIn => limits.note_problem(id, None),
-                Asked::TooMany => {
-                    tracing::info!("usage: {id} said too many requests; asking again in 15 minutes");
+                Asked::TooMany(_) => {
+                    let mins = next.saturating_sub(after).div_ceil(60_000);
+                    tracing::info!("usage: {id} said too many requests; asking again in {mins} minutes");
                     limits.note_problem(id, Some(("HTTP 429".into(), next)));
                 }
                 Asked::Failed(e) => {
@@ -232,7 +289,7 @@ pub async fn watch(rt: Arc<crate::runtime::Manager>, pi_bin: String) {
             continue;
         }
         rt.usage.poll(&pi_bin, &rt.limits, forced, None).await;
-        rt.accounts.poll_others(&pi_bin).await;
+        rt.accounts.poll_others(&pi_bin, &rt.usage).await;
     }
 }
 
@@ -242,7 +299,7 @@ pub async fn refresh(State(app): State<Arc<AppState>>) -> Json<serde_json::Value
     app.runtimes.usage.poll(&app.pi_bin, &app.runtimes.limits, false, None).await;
     // the other saved accounts too (each at most every 5 minutes), when the switch for asking is on
     if app.runtimes.usage.on.load(Ordering::Relaxed) {
-        app.runtimes.accounts.poll_others(&app.pi_bin).await;
+        app.runtimes.accounts.poll_others(&app.pi_bin, &app.runtimes.usage).await;
     }
     Json(app.runtimes.accounts.limits_view(&app.runtimes.limits, now_ms()))
 }
@@ -320,12 +377,20 @@ mod tests {
         assert_eq!([1, 2, 3, 4, 5, 6, 9].map(backoff), [60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000]);
         u.note(&Asked::Failed("x".into()), t);
         assert!(!u.may_ask(t + 59_000, true));
-        u.note(&Asked::TooMany, t);
-        assert!(!u.may_ask(t + 14 * 60_000, false));
-        assert!(u.may_ask(t + 15 * 60_000, false));
+        // TooMany without Retry-After backs off from 5 min (here n=2 -> 10 min)
+        u.note(&Asked::TooMany(None), t);
+        assert!(!u.may_ask(t + 9 * 60_000, false));
+        assert!(u.may_ask(t + 10 * 60_000, false));
+        // TooMany with Retry-After respects it (clamped to [1m, 30m])
+        u.note(&Asked::TooMany(Some(120_000)), t);
+        assert!(!u.may_ask(t + 119_000, false));
+        assert!(u.may_ask(t + 120_000, false));
         // a good answer clears it
         u.note(&Asked::NoSignIn, t);
         assert!(u.may_ask(t + 60_000, false));
+        assert_eq!(parse_retry_after("90"), Some(90_000));
+        assert_eq!(parse_retry_after("0"), None);
+        assert_eq!(parse_retry_after("%header{retry-after}"), None);
     }
 
 }

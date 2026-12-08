@@ -64,23 +64,37 @@ pub async fn stream(axum::extract::State(app): axum::extract::State<std::sync::A
         Ok(k) => k,
         Err(BroadcastStreamRecvError::Lagged(_)) => "all",
     });
-    // the stream ends with the session that opened it (the page then finds itself signed out)
+    // the stream ends with the session that opened it (the page then finds itself signed out) or on server shutdown
     let mut revoked = app.auth.revoked();
+    let mut shutdown = app.shutdown.clone();
     let session = current.map(|c| c.0 .0).filter(|s| !s.is_empty());
     // ended between the guard and the subscription above: over at once
-    let gone = session.as_ref().is_some_and(|s| !app.auth.alive(s));
+    let gone = session.as_ref().is_some_and(|s| !app.auth.alive(s)) || *shutdown.borrow();
     let ended = async move {
         if gone {
             return;
         }
-        let Some(me) = session else { return std::future::pending().await };
-        loop {
-            match revoked.recv().await {
-                Ok(id) if id == me => return,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return std::future::pending().await,
-                _ => {}
+        let wait_shutdown = async {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
             }
+        };
+        let wait_revoked = async {
+            let Some(me) = session else { return std::future::pending().await };
+            loop {
+                match revoked.recv().await {
+                    Ok(id) if id == me => return,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return std::future::pending().await,
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! {
+            _ = wait_shutdown => {}
+            _ = wait_revoked => {}
         }
     };
     let live = live.take_until(ended);

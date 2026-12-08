@@ -44,11 +44,13 @@ pub struct Settings {
     pub limit_prompt: String,
     /// "provider/modelId" that writes the summary; none: the conversation's own model (`ext/oven-compact.ts`).
     pub model: Option<String>,
+    /// "default" (serialized summary) or "last_page" (append a summary prompt to the live prefix to hit KV cache).
+    pub mode: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { idle_enabled: false, idle_minutes: DEFAULT_IDLE_MINUTES, min_tokens: DEFAULT_MIN_TOKENS, limit_enabled: false, limit_percent: DEFAULT_LIMIT_PERCENT, limit_action: "compact".into(), limit_prompt: String::new(), model: None }
+        Self { idle_enabled: false, idle_minutes: DEFAULT_IDLE_MINUTES, min_tokens: DEFAULT_MIN_TOKENS, limit_enabled: false, limit_percent: DEFAULT_LIMIT_PERCENT, limit_action: "compact".into(), limit_prompt: String::new(), model: None, mode: "default".into() }
     }
 }
 
@@ -65,6 +67,9 @@ impl Settings {
         }
         if self.model.as_deref().is_some_and(|m| m.len() > 200 || m.split_once('/').is_none_or(|(p, i)| p.is_empty() || i.is_empty())) {
             return Err("the compaction model must be provider/modelId".into());
+        }
+        if !matches!(self.mode.as_str(), "default" | "last_page") {
+            return Err("mode must be default or last_page".into());
         }
         match self.limit_action.as_str() {
             "compact" => {}
@@ -345,6 +350,13 @@ mod tests {
         assert!(Settings { limit_percent: 100, ..Default::default() }.check().is_err());
         assert!(Settings { model: Some("nomodel".into()), ..Default::default() }.check().is_err());
         assert!(Settings { model: Some("anthropic/claude-x".into()), ..Default::default() }.check().is_ok());
+        assert!(Settings { mode: "last_page".into(), ..Default::default() }.check().is_ok());
+        assert!(Settings { mode: "invalid".into(), ..Default::default() }.check().is_err());
+        // backwards compatibility: an existing auto-compact.json without `mode` loads as "default"
+        std::fs::write(&f, r#"{"idleEnabled":true,"idleMinutes":45}"#).unwrap();
+        let legacy = AutoCompact::load(f.clone()).get();
+        assert_eq!(legacy.mode, "default");
+        assert!(legacy.idle_enabled && legacy.idle_minutes == 45);
         std::fs::write(&f, "{ nope").unwrap();
         assert_eq!(AutoCompact::load(f).get(), Settings::default());
         let _ = std::fs::remove_dir_all(&dir);

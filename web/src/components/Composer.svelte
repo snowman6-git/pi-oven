@@ -14,6 +14,7 @@
   import BgChips from './BgChips.svelte';
   import ComposerMeta from './ComposerMeta.svelte';
   import TodoTray from './TodoTray.svelte';
+  import GoalTray from './GoalTray.svelte';
   import SubagentTray from './SubagentTray.svelte';
   import { settings } from '../lib/settings.svelte';
   import { showcase } from '../lib/showcase.svelte';
@@ -244,7 +245,8 @@
     </section>
   {/if}
 
-  <!-- the model's task list sits right on the message box -->
+  <!-- autonomous goal bar (@narumitw/pi-goal) and task list sit right on the message box -->
+  <GoalTray {chat} />
   <TodoTray {chat} />
   <!-- subagent runs as a bar (Settings → Theme); by default they are chips in the row above -->
   {#if settings.subagentView === 'tray'}<SubagentTray {chat} />{/if}

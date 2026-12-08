@@ -10,6 +10,7 @@ import { Connection } from './connection.svelte';
 import { Subagents } from './subagents.svelte';
 import { COMMAND as SA_COMMAND } from '../addons/subagents';
 import { COMMAND as LENS_COMMAND } from '../addons/lens';
+import { COMMAND as GOAL_COMMAND, STATE_ENTRY as GOAL_STATE, STATUS_KEY as GOAL_STATUS, fromState as goalFromState, isGoalGoing, type GoalState } from '../addons/goal';
 import { partialJson } from './composing';
 import { Editors, type EditorHost } from './editor.svelte';
 import { Live } from './live.svelte';
@@ -98,6 +99,10 @@ export class Chat {
   pins;
   /** The model's task list (the todo add-on), when the package is installed and has been used. */
   todo = $state<TodoTask[] | null>(null);
+  /** Autonomous goal state (@narumitw/pi-goal), when that package is installed and a goal is active/ended. */
+  goal = $state<GoalState | null>(null);
+  /** Raw status line from pi-goal as a live fallback before sessionState arrives. */
+  goalStatus = $state('');
   /** When the wait for the model's next answer began (a message sent, a tool finished), for the "waiting" bubble. */
   waitSince = $state(0);
   /** A message was sent and pi has not said it started yet. */
@@ -243,6 +248,8 @@ export class Chat {
   /** pi-subagents is installed (the add-on for it: chips, tray, notices). */
   get hasSubagents() { return this.commands.some((c) => c.name === SA_COMMAND); }
   get hasLens() { return this.commands.some((c) => c.name === LENS_COMMAND); }
+  /** @narumitw/pi-goal is installed (the add-on for it: goal tray above the message box). */
+  get hasGoal() { return this.commands.some((c) => c.name === GOAL_COMMAND); }
 
   /** The list as the package saved it (survives compaction, and covers calls made through another tool). */
   #todoTimer: ReturnType<typeof setTimeout> | undefined;
@@ -257,6 +264,31 @@ export class Chat {
         if (tasks) this.todo = tasks;
       } catch { /* the conversation's own copy stays */ }
     }, delay);
+  }
+
+  #goalTimer: ReturnType<typeof setTimeout> | undefined;
+  refreshGoal(delay = 0) {
+    clearTimeout(this.#goalTimer);
+    this.#goalTimer = setTimeout(async () => {
+      const file = this.sessionFile;
+      if (!file || !this.hasGoal) return;
+      try {
+        const { data } = await api.sessionState(file, GOAL_STATE);
+        const parsed = goalFromState(data);
+        if (parsed) {
+          if (!parsed.text && this.goal?.id === parsed.id) parsed.text = this.goal.text;
+          this.goal = parsed;
+        } else {
+          this.goal = null;
+        }
+      } catch { /* keep the current copy */ }
+    }, delay);
+  }
+
+  /** Run a `/goal <subcommand>` action from the GoalTray bar (pause, resume, clear). */
+  goalCmd(sub: 'pause' | 'resume' | 'clear') {
+    if (!this.hasGoal) return;
+    this.conn.request({ type: 'prompt', message: `/goal ${sub}` }).catch(() => {});
   }
 
   get hasPermissionExt() { return this.commands.some((c) => c.name === 'oven-permission'); }
@@ -626,6 +658,7 @@ export class Chat {
       this.host.changed();
       void this.refreshStats();
       void this.refreshBgTasks();
+      if (this.hasGoal) this.refreshGoal();
       if (!this.#metaLoaded) void this.#loadMeta();
     } catch (e) {
       if (seq === this.#loadSeq) this.loadError = (e as Error).message;
@@ -638,7 +671,7 @@ export class Chat {
       this.conn.request<{ models: ModelInfo[] }>({ type: 'get_available_models' }),
       this.conn.request<{ levels: ThinkingLevel[] }>({ type: 'get_available_thinking_levels' }),
     ]);
-    if (cmds.status === 'fulfilled') { this.commands = cmds.value.commands; this.refreshTodo(); }
+    if (cmds.status === 'fulfilled') { this.commands = cmds.value.commands; this.refreshTodo(); this.refreshGoal(); }
     if (models.status === 'fulfilled') this.models = models.value.models;
     if (levels.status === 'fulfilled') this.levels = levels.value.levels;
     if (cmds.status === 'fulfilled' && models.status === 'fulfilled' && levels.status === 'fulfilled') {
@@ -913,6 +946,7 @@ export class Chat {
     clearTimeout(this.#statsTimer);
     clearTimeout(this.#bgTimer);
     clearTimeout(this.#todoTimer);
+    clearTimeout(this.#goalTimer);
     clearTimeout(this.#placeTimer);
     this.sa.dispose();
     this.live.dispose();
@@ -1048,10 +1082,11 @@ export class Chat {
         this.host.changed();
         void this.refreshStats();
         void this.conn.request<SessionState>({ type: 'get_state' }).then((s) => this.#takeState(s)).catch(() => {});
-        // Only notify when a real live run finished and no background tasks, subagents, retry, or limit wait remain active.
-        if (wasRunning && !this.#replaying && !this.long && !this.resume && this.bg.running === 0 && this.sa.running === 0) {
+        // Only notify when a real live run finished and no background tasks, subagents, retry, limit wait, or active goal remain.
+        if (wasRunning && !this.#replaying && !this.long && !this.resume && this.bg.running === 0 && this.sa.running === 0 && !isGoalGoing(this.goal)) {
           this.host.notify(this, 'done');
         }
+        if (this.hasGoal) this.refreshGoal(200);
         break;
       }
       case 'turn_end':
@@ -1331,6 +1366,12 @@ export class Chat {
               }
             }, 800);
           }
+          break;
+        }
+        if (r.statusKey === GOAL_STATUS) {
+          this.goalStatus = r.statusText ? stripAnsi(r.statusText).trim() : '';
+          if (!this.goalStatus) this.goal = null;
+          this.refreshGoal(150);
           break;
         }
         if (r.statusKey === 'oven-limits') {

@@ -60,6 +60,8 @@ pub struct AppState {
     pub root: Option<PathBuf>,
     pub self_update: Arc<selfupdate::SelfUpdate>,
     pub watches: watch::Watches,
+    /// Signals open SSE / WebSocket streams to close immediately on Ctrl+C / SIGTERM.
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Browsers on another origin (a Tauri webview, a dev server) need explicit permission.
@@ -122,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
 
     let runtimes = runtime::Manager::new(cfg.clone());
     let logins = auth::Auth::open(&secrets);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let app = Arc::new(AppState {
         secrets,
         throttle: Default::default(),
@@ -136,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
         root: cfg.root.clone(),
         self_update: Default::default(),
         watches: Default::default(),
+        shutdown: shutdown_rx.clone(),
     });
     tokio::spawn(app.self_update.clone().watch());
     runtimes.accounts.load_numbers();
@@ -217,9 +221,27 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     banner(&cfg, addr, token.as_deref(), generated, password.is_some());
 
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
+            let mut rx = shutdown_rx;
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+    ));
+    tokio::select! {
+        res = &mut serve => { res?; }
+        _ = shutdown_signal() => {
+            let _ = shutdown_tx.send(true);
+            tokio::spawn(async {
+                shutdown_signal().await;
+                std::process::exit(130);
+            });
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serve).await;
+        }
+    }
     runtimes.close_all().await;
     Ok(())
 }

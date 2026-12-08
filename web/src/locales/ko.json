@@ -727,6 +727,30 @@
     "attachImage": "이미지 첨부",
     "message": "메시지"
   },
+  "goal": {
+    "title": "목표",
+    "status": {
+      "active": "진행 중",
+      "waiting": "대기",
+      "paused": "일시정지",
+      "blocked": "막힘",
+      "usage_limited": "한도 도달",
+      "budget_limited": "예산 도달",
+      "complete": "완료"
+    },
+    "pause": "일시정지",
+    "resume": "재개",
+    "clear": "목표 취소",
+    "hide": "닫기",
+    "budget": "토큰 예산",
+    "iterShort": "{n}회",
+    "iter": "반복 {n}회",
+    "turns": "자동 턴 {n}회",
+    "safety": {
+      "continuation_limit": "자동 이어가기 한도에 도달해 일시정지되었습니다.",
+      "no_progress": "진전이 없어 안전을 위해 일시정지되었습니다."
+    }
+  },
   "todo": {
     "completed": "완료",
     "inProgress": "진행 중",
@@ -1065,6 +1089,14 @@
       "d4000": "작게. 압축 뒤 가장 작아짐",
       "d20000": "pi의 기본값",
       "d40000": "더 많이 원문으로"
+    },
+    "mode": {
+      "name": "압축 방식",
+      "default": "기본 압축",
+      "lastPage": "LastPage 압축",
+      "defaultHint": "대화를 텍스트로 정리해 새로 요약합니다. 별도 압축 모델을 쓰거나 컨텍스트가 한계에 가까울 때 적합합니다.",
+      "lastPageHint": "기존 시스템·도구·대화 앞부분을 그대로 두고 끝에 요약 요청만 붙여 KV·프롬프트 캐시를 재사용합니다. 창 여유가 부족하거나 실패하면 기본 압축으로 돌아갑니다.",
+      "modelFallback": "별도 압축 모델이 지정되어 있어 KV 캐시를 공유할 수 없습니다. 압축 시 기본 압축으로 동작합니다."
     },
     "model": {
       "name": "압축 모델",

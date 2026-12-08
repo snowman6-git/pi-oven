@@ -28,6 +28,8 @@ export interface AutoCompactSettings {
   limitEnabled: boolean; limitPercent: number; limitAction: 'compact' | 'summary' | 'commit' | 'custom'; limitPrompt: string;
   /** "provider/modelId" that writes the summary; null: the conversation's own model */
   model: string | null;
+  /** "default": serialized summary; "last_page": append summary prompt to live prefix for KV cache reuse */
+  mode: 'default' | 'last_page';
 }
 export interface PiCompaction { keepRecentTokens: number | null; default: number }
 

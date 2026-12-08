@@ -746,6 +746,30 @@
     "attachImage": "Attach image",
     "message": "Message"
   },
+  "goal": {
+    "title": "Goal",
+    "status": {
+      "active": "Active",
+      "waiting": "Waiting",
+      "paused": "Paused",
+      "blocked": "Blocked",
+      "usage_limited": "Limit hit",
+      "budget_limited": "Budget hit",
+      "complete": "Complete"
+    },
+    "pause": "Pause",
+    "resume": "Resume",
+    "clear": "Clear goal",
+    "hide": "Dismiss",
+    "budget": "Token budget",
+    "iterShort": "#{n}",
+    "iter": "Iteration {n}",
+    "turns": "{n} auto turns",
+    "safety": {
+      "continuation_limit": "Paused after reaching the automatic continuation limit.",
+      "no_progress": "Paused automatically because no progress was detected."
+    }
+  },
   "todo": {
     "completed": "Done",
     "inProgress": "In progress",
@@ -1099,6 +1123,14 @@
       "d4000": "Small: the smallest result",
       "d20000": "pi's default",
       "d40000": "Keep more verbatim"
+    },
+    "mode": {
+      "name": "Compaction method",
+      "default": "Default",
+      "lastPage": "LastPage",
+      "defaultHint": "Serializes the conversation into text and summarizes it fresh. Best when using a separate compaction model or near the context limit.",
+      "lastPageHint": "Keeps the existing system prompt, tools, and messages prefix intact and appends one summary request to reuse KV and prompt caches. Falls back to default compaction if the window is tight or the call fails.",
+      "modelFallback": "A separate compaction model is set, so KV cache cannot be shared. Compaction will fall back to the default method."
     },
     "model": {
       "name": "Compaction model",

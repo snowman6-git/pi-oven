@@ -74,12 +74,12 @@ pub async fn ask(pi_bin: &str) -> Asked {
 pub async fn ask_with(token: &str) -> Asked {
     let headers = format!("Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\n");
     match super::get(USAGE, &headers).await {
-        Ok((200, body)) => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| entry_from(&v)) {
+        Ok((200, body, _)) => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| entry_from(&v)) {
             Some(e) => Asked::Got(e),
             None => Asked::Failed("usage: no limits in the answer".into()),
         },
-        Ok((429, _)) => Asked::TooMany,
-        Ok((c, _)) => Asked::Failed(format!("usage: HTTP {c}")),
+        Ok((429, _, retry)) => Asked::TooMany(retry),
+        Ok((c, _, _)) => Asked::Failed(format!("usage: HTTP {c}")),
         Err(e) => Asked::Failed(e),
     }
 }
