@@ -230,7 +230,7 @@ fn url_origin(u: &str) -> Option<(String, String)> {
 }
 
 pub async fn upsert(State(app): State<Arc<AppState>>, Json(req): Json<Upsert>) -> Response {
-    let res = (|| -> Result<(), Bad> {
+    let res = (|| -> Result<Option<String>, Bad> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         plain(&req.provider, tr!("제공자 이름", "The provider name"), 64)?;
         if !req
@@ -309,6 +309,7 @@ pub async fn upsert(State(app): State<Arc<AppState>>, Json(req): Json<Upsert>) -
                 p.insert("apiKey".into(), json!(k));
             }
         }
+        let mut new_xhigh = false;
         if let Some(m) = &req.model {
             let mut entry = Map::new();
             entry.insert("id".into(), json!(m.id.trim()));
@@ -355,14 +356,25 @@ pub async fn upsert(State(app): State<Arc<AppState>>, Json(req): Json<Upsert>) -
                 }
                 None => {
                     set_levels(&mut entry, m.xhigh, m.max);
+                    new_xhigh = m.xhigh;
                     models.push(Value::Object(entry));
                 }
             }
         }
-        write(&doc)
+        write(&doc)?;
+        if new_xhigh {
+            let id = req.model.as_ref().unwrap().id.trim().to_owned();
+            return Ok(Some(id));
+        }
+        Ok(None)
     })();
     match res {
-        Ok(()) => {
+        Ok(Some(id)) => {
+            app.runtimes.prefs.apply(req.provider.trim(), &[id], Some(Some("xhigh")), None, None);
+            app.runtimes.models_changed().await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(None) => {
             app.runtimes.models_changed().await;
             StatusCode::NO_CONTENT.into_response()
         }

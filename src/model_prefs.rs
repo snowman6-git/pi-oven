@@ -104,7 +104,7 @@ impl ModelPrefs {
     }
 
     /// Apply one change to the provider and to each of `models` (all at once, saved once).
-    fn apply(&self, provider: &str, models: &[String], level: Option<Option<&str>>, shown: Option<bool>, provider_shown: Option<bool>) -> bool {
+    pub(crate) fn apply(&self, provider: &str, models: &[String], level: Option<Option<&str>>, shown: Option<bool>, provider_shown: Option<bool>) -> bool {
         if provider.is_empty() || models.iter().any(String::is_empty) {
             return false;
         }

@@ -727,14 +727,12 @@
   .state.bg {
     background: transparent;
     box-shadow: inset 0 0 0 1.5px var(--heat);
-    position: relative;
   }
   .state.unseen {
     background: var(--accent);
   }
   .state.run {
     background: var(--heat);
-    position: relative;
   }
   .del {
     position: absolute;
