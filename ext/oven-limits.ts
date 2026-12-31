@@ -10,8 +10,8 @@
  * - ChatGPT over HTTP (SSE): pi falls back to it when a WebSocket closes; then the same numbers come as
  *   `x-codex-primary-*` / `x-codex-secondary-*` response headers (`chatgptFromHeaders`).
  * - Claude (anthropic, subscription sign-in): `anthropic-ratelimit-unified-<window>-utilization` / `-reset` / `-status`
- *   headers, read as Claude Code reads them (`claudeFromHeaders`). They come only with a reply that got through: pi
- *   throws on an error status before this hook, so a 429 brings none (the server asks the usage address then).
+ *   headers, read as Claude Code reads them (`claudeFromHeaders`). pi 1.10+ invokes `after_provider_response` on both
+ *   normal replies and 429 error responses, so passive headers cover active usage and limit hits without polling.
  *   API-key use sends other headers and is left alone.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -101,6 +101,15 @@ function claudeFromHeaders(provider: string, h: Headers, status: number, now: nu
 		rejected ||= out;
 		windows.push({ minutes, used: out ? Math.max(100, u * 100) : u * 100, resetAt: resetFrom(h[`anthropic-ratelimit-unified-${m[1]}-reset`], null, now) });
 	}
+	if (!windows.length && rejected) {
+		// Some 429 responses carry unified-reset / representative-claim without per-window utilization headers.
+		const resetAt = resetFrom(h["anthropic-ratelimit-unified-reset"], null, now);
+		const claim = h["anthropic-ratelimit-unified-representative-claim"] ?? "";
+		if (resetAt != null || claim) {
+			const minutes = claim.startsWith("seven_day") || claim === "7d" ? 10080 : 300;
+			windows.push({ minutes, used: 100, resetAt });
+		}
+	}
 	if (!windows.length) return null;
 	return { provider, plan: null, at: now, limitReached: rejected, windows };
 }
@@ -115,27 +124,29 @@ function claudeFromHeaders(provider: string, h: Headers, status: number, now: nu
  * content leaves pi: hashes stay here, only positions, roles and sizes go.
  */
 const TRACE = "oven-trace";
-let previous: { sys: string; tools: string; msgs: string[] } | null = null;
+type TraceState = { sys: string; tools: string; msgs: string[] };
 
 function hashPart(v: unknown): { hash: string; bytes: number; hasCache: boolean } {
 	let hasCache = false;
-	// `cache_control` marks move to the newest messages with every request: not a change of the content
+	// `cache_control` marks move to the newest messages with every request: not a change of the content;
+	// `abortSignal` is a per-request handle (Google SDK) and not prompt content.
 	const s =
 		JSON.stringify(v, (k, x) => {
 			if (k === "cache_control") {
 				hasCache = true;
 				return undefined;
 			}
+			if (k === "abortSignal") return undefined;
 			return x;
 		}) ?? "";
 	return { hash: createHash("sha1").update(s).digest("base64"), bytes: Buffer.byteLength(s, "utf8"), hasCache };
 }
 
-function trace(payload: any): Record<string, unknown> | null {
+function trace(payload: any, previous: TraceState | null): { out: Record<string, unknown>; next: TraceState } | null {
 	if (!payload || typeof payload !== "object") return null;
 	const msgs: unknown[] = Array.isArray(payload.messages) ? payload.messages : Array.isArray(payload.input) ? payload.input : Array.isArray(payload.contents) ? payload.contents : [];
-	const sysInfo = hashPart(payload.system ?? payload.instructions ?? payload.systemInstruction ?? null);
-	const toolsInfo = hashPart(payload.tools ?? null);
+	const sysInfo = hashPart(payload.system ?? payload.instructions ?? payload.systemInstruction ?? payload.config?.systemInstruction ?? null);
+	const toolsInfo = hashPart(payload.tools ?? payload.config?.tools ?? null);
 	const msgHashes: string[] = [];
 	const marks: number[] = [];
 	let bytes = sysInfo.bytes + toolsInfo.bytes;
@@ -145,35 +156,41 @@ function trace(payload: any): Record<string, unknown> | null {
 		bytes += info.bytes;
 		if (info.hasCache) marks.push(i);
 	}
-	const now = { sys: sysInfo.hash, tools: toolsInfo.hash, msgs: msgHashes };
+	const next: TraceState = { sys: sysInfo.hash, tools: toolsInfo.hash, msgs: msgHashes };
 	const out: Record<string, unknown> = { at: Date.now(), n: msgs.length, marks, bytes };
 	if (previous) {
-		const common = Math.min(previous.msgs.length, now.msgs.length);
+		const common = Math.min(previous.msgs.length, next.msgs.length);
 		let first = 0;
-		while (first < common && previous.msgs[first] === now.msgs[first]) first++;
+		while (first < common && previous.msgs[first] === next.msgs[first]) first++;
 		out.prevN = previous.msgs.length;
 		// the first message that is not the one before at that place (`null`: this request only adds to the last one)
-		const diverged = first < common || now.msgs.length < previous.msgs.length;
+		const diverged = first < common || next.msgs.length < previous.msgs.length;
 		out.first = diverged ? first : null;
 		if (first < common) out.role = (msgs[first] as any)?.role ?? (msgs[first] as any)?.type ?? null;
-		out.sys = now.sys !== previous.sys;
-		out.tools = now.tools !== previous.tools;
+		out.sys = next.sys !== previous.sys;
+		out.tools = next.tools !== previous.tools;
 	}
-	previous = now;
-	return out;
+	return { out, next };
 }
 
 // ── wiring ─────────────────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-	pi.on("session_start", () => {
+	let previous: TraceState | null = null;
+
+	const resetTrace = () => {
 		previous = null;
-	});
+	};
+	pi.on("session_start", resetTrace);
+	pi.on("session_shutdown", resetTrace);
 
 	pi.on("before_provider_request", (event, ctx) => {
 		try {
-			const t = trace(event.payload);
-			if (t) ctx.ui.setStatus(TRACE, JSON.stringify(t));
+			const res = trace(event.payload, previous);
+			if (res) {
+				previous = res.next;
+				ctx.ui.setStatus(TRACE, JSON.stringify(res.out));
+			}
 		} catch {
 			// a log line is not worth a failed request
 		}
@@ -192,7 +209,8 @@ export default function (pi: ExtensionAPI) {
 			if (val != null) h[k.toLowerCase()] = String(val);
 		}
 		const now = Date.now();
-		const evProvider = typeof (event as { provider?: unknown }).provider === "string" ? (event as { provider: string }).provider : null;
+		const rawProvider = (event as unknown as { provider?: unknown }).provider;
+		const evProvider = typeof rawProvider === "string" && rawProvider ? rawProvider : null;
 		// Attribute by response header family (or explicit event.provider) so a compaction summary on another provider
 		// never overwrites the conversation's provider limits.
 		send(

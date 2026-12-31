@@ -12,7 +12,8 @@
  * ever chosen (the web UI may then bring over the choice it kept from before).
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 type Mode = "auto" | "manual";
 const READ_ONLY = new Set(["read", "grep", "find", "ls", "get_goal", "symbol_search", "project_report", "module_report", "read_symbol", "read_enclosing"]);
@@ -31,9 +32,13 @@ export default function (pi: ExtensionAPI) {
 	let mode: Mode = saved() ?? (process.env.PI_OVEN_PERMISSION === "manual" ? "manual" : "auto");
 	const status = () => (chosen ? mode : `${mode}-default`);
 
+	let tmpSeq = 0;
 	const describe = (name: string, input: unknown): string => {
 		const inp = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
-		if (name === "bash") return String(inp.command ?? "").slice(0, 2000);
+		if (name === "bash" || name === "powershell") {
+			const cmd = String(inp.command ?? "");
+			return cmd.length > 2000 ? `${cmd.slice(0, 2000)}\n… (+${cmd.length - 2000} chars)` : cmd;
+		}
 		if (typeof inp.path === "string") return `${name} ${inp.path}`;
 		const first = Object.values(inp).find((v) => typeof v === "string") as string | undefined;
 		return first ? `${name}: ${first.slice(0, 300)}` : name;
@@ -57,11 +62,17 @@ export default function (pi: ExtensionAPI) {
 				mode = next;
 				chosen = true;
 				if (file) {
+					const tmp = `${file}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
 					try {
-						const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+						mkdirSync(dirname(file), { recursive: true });
 						writeFileSync(tmp, mode);
 						renameSync(tmp, file);
 					} catch {
+						try {
+							unlinkSync(tmp);
+						} catch {
+							/* ignore cleanup error */
+						}
 						/* this process still follows it */
 					}
 				}

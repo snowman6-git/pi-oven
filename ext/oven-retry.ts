@@ -25,6 +25,19 @@ const NOTE = "oven-baton";
 const REST = "oven-rest";
 const MODELS_COMMAND = "oven-models";
 
+/** Canonical JSON stringification with sorted object keys so model equality ignores key order. */
+function stableStringify(v: unknown): string {
+	if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+	if (Array.isArray(v)) {
+		return `[${v.map((x) => (x === undefined || typeof x === "function" || typeof x === "symbol" ? "null" : stableStringify(x))).join(",")}]`;
+	}
+	const obj = v as Record<string, unknown>;
+	const keys = Object.keys(obj)
+		.filter((k) => obj[k] !== undefined && typeof obj[k] !== "function" && typeof obj[k] !== "symbol")
+		.sort();
+	return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
+}
+
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand(TYPE, {
 		description: "Try the failed request again (used by pi-oven)",
@@ -61,7 +74,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const cur = ctx.model;
 			const next = cur && ctx.modelRegistry.find(cur.provider, cur.id);
-			if (!cur || !next || JSON.stringify(next) === JSON.stringify(cur)) return;
+			if (!cur || !next || stableStringify(next) === stableStringify(cur)) return;
 			const level = pi.getThinkingLevel();
 			try {
 				if (await pi.setModel(next)) pi.setThinkingLevel(level);
@@ -74,19 +87,32 @@ export default function (pi: ExtensionAPI) {
 	pi.on("context", async (event) => {
 		const isOurs = (m: { role: string; customType?: string }) => m.role === "custom" && m.customType === TYPE;
 		const isNote = (m: { role: string; customType?: string }) => m.role === "custom" && (m.customType === NOTE || m.customType === REST);
-		// Collapse consecutive retry messages (e.g. 100 failed tries in a row → 1) without retroactively deleting
-		// retry messages from earlier completed turns, which would invalidate the prompt cache.
+		const isFailedAssistant = (m: { role: string; stopReason?: string }) =>
+			m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted");
+		// Collapse consecutive retry messages (e.g. 100 failed tries in a row → 1), even when failed/aborted assistant
+		// messages sit between them, without retroactively deleting retries from earlier completed turns (preserves cache).
 		const kept: typeof event.messages = [];
 		let changed = false;
+		let lastRetryIdx = -1;
 		for (const m of event.messages) {
 			if (isNote(m)) {
 				changed = true;
 				continue;
 			}
-			if (isOurs(m) && kept.length > 0 && isOurs(kept[kept.length - 1])) {
-				kept[kept.length - 1] = m;
-				changed = true;
+			if (isOurs(m)) {
+				if (lastRetryIdx >= 0) {
+					// Everything between lastRetryIdx and now was failed/aborted assistant attempts: replace with latest retry.
+					kept.splice(lastRetryIdx, kept.length - lastRetryIdx, m);
+					lastRetryIdx = kept.length - 1;
+					changed = true;
+					continue;
+				}
+				lastRetryIdx = kept.length;
+				kept.push(m);
 				continue;
+			}
+			if (!isFailedAssistant(m as any)) {
+				lastRetryIdx = -1;
 			}
 			kept.push(m);
 		}
