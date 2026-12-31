@@ -6,12 +6,17 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::{runtime::Runtime, AppState};
+use crate::{protocol::{is_valid_rpc_id, response_id}, runtime::Runtime, AppState};
 
-pub async fn handler(State(app): State<Arc<AppState>>, Path(id): Path<String>, current: Option<axum::Extension<crate::auth::Current>>, ws: WebSocketUpgrade) -> Response {
+pub async fn handler(
+    State(app): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    current: Option<axum::Extension<crate::auth::Current>>,
+    ws: WebSocketUpgrade,
+) -> Response {
     // the session that opened it (none on a server without secrets): when that session is ended, the socket closes
     let session = current.map(|c| c.0 .0).filter(|s| !s.is_empty());
     match app.runtimes.get(&id).await {
@@ -74,28 +79,21 @@ impl Want {
     }
 }
 
-/// A response line's request id (pi puts it first) and whether the line is a response at all.
-pub(crate) fn response_id(line: &str) -> Option<Option<&str>> {
-    if let Some(rest) = line.strip_prefix(r#"{"type":"response""#) {
-        // the id may come after the type (not from pi itself, but nothing should hang on the order)
-        // (160 bytes may end inside a character: a model's name in a set_model answer can be Korean)
-        let mut n = rest.len().min(160);
-        while !rest.is_char_boundary(n) {
-            n -= 1;
-        }
-        let head = &rest[..n];
-        return Some(head.find(r#","id":""#).and_then(|i| {
-            let id = &rest[i + 7..];
-            id.find('"').map(|e| &id[..e])
-        }));
-    }
-    let rest = line.strip_prefix(r#"{"id":""#)?;
-    let end = rest.find('"')?;
-    rest[end..].starts_with(r#"","type":"response""#).then_some(Some(&rest[..end]))
-}
-
 fn is_user(m: &serde_json::Value) -> bool {
     m["role"] == "user"
+}
+
+/// Approximate serialized byte length of a JSON value without allocating a `String`.
+fn json_byte_len(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Number(_) => 10,
+        serde_json::Value::String(s) => s.len() + 2,
+        serde_json::Value::Array(a) => 2 + a.iter().map(|x| json_byte_len(x) + 1).sum::<usize>(),
+        serde_json::Value::Object(o) => 2 + o.iter().map(|(k, x)| k.len() + 4 + json_byte_len(x)).sum::<usize>(),
+    }
 }
 
 /// Where a page's share of `msgs[..end]` starts: as far back as fits in `bytes` (at least one message), then moved to
@@ -107,7 +105,7 @@ fn cut(msgs: &[serde_json::Value], end: usize, bytes: usize) -> usize {
     }
     let (mut s, mut size) = (end, 0usize);
     while s > 0 {
-        let len = msgs[s - 1].to_string().len();
+        let len = json_byte_len(&msgs[s - 1]);
         if s < end && size + len > bytes {
             break;
         }
@@ -128,7 +126,8 @@ fn first_said(msgs: &[serde_json::Value]) -> Option<String> {
         serde_json::Value::Array(parts) => parts.iter().find(|p| p["type"] == "text").and_then(|p| p["text"].as_str()).unwrap_or("").to_owned(),
         _ => String::new(),
     };
-    Some(text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect())
+    let clean = crate::util::strip_skill(&text);
+    Some(clean.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect())
 }
 
 /// pi's whole history, cut down to the part the page asked for. The answer says where that part starts in the
@@ -214,18 +213,36 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
     // history (megabytes) is no business of another's. `Some(want)`: a history request, and the part of it the page wants.
     let mut mine: std::collections::HashMap<String, Option<Want>> = std::collections::HashMap::new();
     let mut mine_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    // (resolving the folder may touch a slow disk; the handle keeps the watcher alive as long as this page looks)
-    let cwd = std::path::PathBuf::from(&rt.info.cwd);
-    let hub = tokio::task::spawn_blocking(move || app.watches.of(&cwd)).await.ok().flatten();
-    let mut files = hub.as_ref().map(|h| h.subscribe());
+    // Start the folder watcher asynchronously so a slow disk or git rev-parse never stalls initial RPC messages
+    // (`get_state`, `get_messages`) or WebSocket pings on this socket.
+    let (watch_tx, mut watch_rx) = tokio::sync::oneshot::channel();
+    {
+        let app = app.clone();
+        let cwd = std::path::PathBuf::from(&rt.info.cwd);
+        tokio::task::spawn_blocking(move || {
+            let _ = watch_tx.send(app.watches.of(&cwd));
+        });
+    }
+    let mut _hub: Option<Arc<crate::watch::Hub>> = None;
+    let mut files: Option<tokio::sync::broadcast::Receiver<Arc<str>>> = None;
+    let mut watch_pending = true;
     let mut ping = tokio::time::interval(Duration::from_secs(25));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // First tick fires immediately; consume it so the first real ping goes out at +25s.
+    ping.tick().await;
+    let mut ping_sent_at: Option<Instant> = None;
     loop {
+        if *shutdown.borrow() {
+            let _ = send(&mut sock, Message::Close(None)).await;
+            break;
+        }
         tokio::select! {
             ev = events.recv() => match ev {
                 Ok(line) => {
+                    let t0 = Instant::now();
                     let mut out: Option<String> = None;
                     if let Some(id) = response_id(&line) {
-                        let Some(want) = id.and_then(|id| mine.remove(id)) else { continue };
+                        let Some(want) = id.as_deref().and_then(|id| mine.remove(id)) else { continue };
                         if let Some(want) = want {
                             // megabytes of JSON parsed and written again: not on the async worker
                             let l = line.clone();
@@ -234,6 +251,12 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                     }
                     let text = out.unwrap_or_else(|| line.to_string());
                     if !send(&mut sock, Message::text(text)).await { break }
+                    // A slow large frame (e.g. megabyte get_messages shaping/sending over mobile) holds the loop so
+                    // incoming Pongs couldn't be polled yet: reset the ping timer instead of false-disconnecting.
+                    if t0.elapsed() >= Duration::from_secs(2) {
+                        ping_sent_at = None;
+                        ping.reset();
+                    }
                     if line.starts_with(r#"{"type":"oven_exit""#) { break }
                 }
                 Err(RecvError::Lagged(n)) => {
@@ -247,13 +270,17 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                 Err(RecvError::Closed) => break,
             },
             msg = sock.recv() => match msg {
+                Some(Ok(Message::Pong(_))) => {
+                    ping_sent_at = None;
+                }
                 Some(Ok(Message::Text(t))) => {
+                    ping_sent_at = None;
                     // Only forward well-formed protocol records; pi answers garbage with a parse error anyway.
                     let mut parsed = serde_json::from_str::<serde_json::Value>(&t).ok();
                     let ok = parsed.as_ref().is_some_and(|v| v.get("type").is_some_and(|t| t.is_string()));
                     let mut forward = t.to_string();
                     if let Some(v) = parsed.as_mut() {
-                        if let Some(id) = v["id"].as_str().filter(|id| id.len() <= 64).map(str::to_owned) {
+                        if let Some(id) = v["id"].as_str().filter(|id| is_valid_rpc_id(id)).map(str::to_owned) {
                             // a history request may say which part the page wants; pi is not told (it answers with all of it)
                             let want = if v["type"] == "get_messages" { Want::from_request(v) } else { None };
                             if want.is_some() {
@@ -265,10 +292,8 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                                     let Some(oldest) = mine_order.pop_front() else { break };
                                     mine.remove(&oldest);
                                 }
-                                while mine_order.len() > 2000 {
-                                    let Some(front) = mine_order.front() else { break };
-                                    if mine.contains_key(front) { break }
-                                    mine_order.pop_front();
+                                if mine_order.len() > 2000 {
+                                    mine_order.retain(|k| mine.contains_key(k));
                                 }
                                 if mine.insert(id.clone(), want).is_none() {
                                     mine_order.push_back(id);
@@ -279,7 +304,9 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                             if let Some(id) = v["id"].as_str() { rt.dialog_answered(id); }
                         }
                         if v["type"] == "set_model" {
-                            if let (Some(p), Some(m)) = (v["provider"].as_str(), v["modelId"].as_str()) { rt.model_chosen(p, m); }
+                            if let (Some(p), Some(m)) = (v["provider"].as_str(), v["modelId"].as_str()) {
+                                rt.model_chosen(v["id"].as_str(), p, m);
+                            }
                         }
                         // a message to a plan that is used up is held back, unless the person says send it anyway
                         if v["type"] == "prompt" {
@@ -288,7 +315,7 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                                 forward = v.to_string();
                             } else if !v["message"].as_str().is_some_and(|m| m.trim_start().starts_with('/')) {
                                 // Zero-Waste keeps it and sends it when the limit resets (the strip shows it)
-                                if let Some(held) = rt.limit_hold().filter(|h| rt.hold(v.clone(), h)) {
+                                if let Some(held) = rt.limit_hold().await.filter(|h| rt.hold(v.clone(), h)) {
                                     let mut r = serde_json::json!({ "type": "response", "command": "prompt", "success": true, "data": { "held": held } });
                                     if let Some(id) = v["id"].as_str() {
                                         mine.remove(id); // pi gets it later without its id: no answer to wait for
@@ -302,14 +329,21 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                     }
                     let kind = parsed.as_ref().and_then(|v| v["type"].as_str()).unwrap_or("");
                     if matches!(kind, "prompt" | "steer" | "follow_up") { rt.page_sent() }
-                    // pi refuses a prompt while our compaction runs: it goes when that is over (not waited for here: this loop carries events and pings)
+                    // pi refuses a prompt while our compaction runs: queue it in order until compaction ends
                     if ok && kind == "prompt" && rt.is_compacting() {
-                        rt.send_after_compaction(forward);
+                        rt.queue_after_compaction(forward);
                     } else if ok && !rt.send(forward).await { break }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => {}
             },
+            res = &mut watch_rx, if watch_pending => {
+                watch_pending = false;
+                if let Ok(Some(hub)) = res {
+                    files = Some(hub.subscribe());
+                    _hub = Some(hub);
+                }
+            }
             f = changed(&mut files) => match f {
                 Ok(line) => { if !send(&mut sock, Message::text(line.to_string())).await { break } }
                 // some were missed: the page looks at the folder itself
@@ -326,9 +360,15 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
                 _ => {}
             },
             _ = ping.tick() => {
-                if !send(&mut sock, Message::Ping(Vec::new().into())).await { break }
+                if ping_sent_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(20)) {
+                    break;
+                }
+                if ping_sent_at.is_none() {
+                    ping_sent_at = Some(Instant::now());
+                    if !send(&mut sock, Message::Ping(Vec::new().into())).await { break }
+                }
             },
-            _ = shutdown.changed(), if !*shutdown.borrow() => {
+            _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = send(&mut sock, Message::Close(None)).await;
                     break;
@@ -341,20 +381,6 @@ async fn attach(mut sock: WebSocket, rt: Arc<Runtime>, app: Arc<crate::AppState>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn knows_a_response_and_its_id() {
-        assert_eq!(response_id(r#"{"id":"ab-1","type":"response","command":"get_state"}"#), Some(Some("ab-1")));
-        assert_eq!(response_id(r#"{"type":"response","command":"set_model"}"#), Some(None));
-        assert_eq!(response_id(r#"{"type":"response","id":"z-9","command":"get_state"}"#), Some(Some("z-9")));
-        assert_eq!(response_id(r#"{"type":"message_end","id":"x"}"#), None);
-        assert_eq!(response_id(r#"{"id":"x","type":"extension_ui_request"}"#), None);
-        // byte 160 inside a Korean character (3 bytes each) must not panic
-        for pad in 0..3 {
-            let line = format!(r#"{{"type":"response","command":"set_model","data":{{"name":"{}{}"}}}}"#, "a".repeat(pad), "모델".repeat(60));
-            assert_eq!(response_id(&line), Some(None));
-        }
-    }
 
     fn shaped(line: &str, w: Want) -> serde_json::Value {
         serde_json::from_str(&shape(line, w).unwrap()).unwrap()

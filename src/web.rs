@@ -11,6 +11,10 @@ struct Assets;
 
 pub async fn serve(uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
+    // Never fall back to index.html for unknown API endpoints or direct precompressed sidecars.
+    if path == "api" || path.starts_with("api/") || path.ends_with(".br") || path.ends_with(".gz") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let wanted = if path.is_empty() { "index.html" } else { path };
 
     // Unknown paths without an extension are client-side routes.
@@ -63,8 +67,14 @@ fn encodings(headers: &HeaderMap) -> Vec<(&'static str, &'static str)> {
         .map(|part| {
             let mut it = part.split(';');
             let name = it.next().unwrap_or("").trim().to_ascii_lowercase();
-            // `q=0` (0.0, 0.000) says "not this one"
-            let refused = it.any(|p| p.trim().strip_prefix("q=").and_then(|q| q.trim().parse::<f32>().ok()).is_some_and(|q| q <= 0.0));
+            // `q=0` (0.0, 0.000, or `Q=0`) says "not this one"
+            let refused = it.any(|p| {
+                let p = p.trim();
+                p.strip_prefix("q=")
+                    .or_else(|| p.strip_prefix("Q="))
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
             (name, !refused)
         })
         .collect();
@@ -95,9 +105,17 @@ mod tests {
     fn the_encoding_is_one_the_browser_takes_brotli_first() {
         assert_eq!(picked("gzip, deflate, br, zstd"), ["br", "gzip"]);
         assert_eq!(picked("gzip, deflate"), ["gzip"]);
-        assert_eq!(picked("BR;q=0.5 , gzip;q=0"), ["br"]);
+        assert_eq!(picked("BR;q=0.5 , gzip;Q=0"), ["br"]);
         assert_eq!(picked("*;q=0.1, br;q=0.0"), ["gzip"]);
         assert!(picked("identity").is_empty() && picked("").is_empty());
         assert!(encodings(&HeaderMap::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_paths_and_sidecar_extensions_return_404() {
+        for p in ["/api/nonexistent", "/api", "/assets/app.js.br", "/index.html.gz"] {
+            let res = serve(p.parse().unwrap(), HeaderMap::new()).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "path={p}");
+        }
     }
 }

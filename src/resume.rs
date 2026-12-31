@@ -12,9 +12,9 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc, sync::Mutex};
+use std::sync::{Arc, Mutex};
 
-use crate::{api::fail, AppState};
+use crate::{api::fail, persist::JsonStore, util::lock, AppState};
 
 pub const DEFAULT_TEXT: &str = "계속해";
 /// After the reset: just enough for the provider's clock to agree. The point is not to lose a minute.
@@ -43,40 +43,43 @@ impl Default for Settings {
 
 /// The switch and the message, shared by every session and device.
 pub struct Resume {
-    s: Mutex<Settings>,
-    file: Option<PathBuf>,
+    store: Option<JsonStore<Settings>>,
+    mem: Mutex<Settings>,
 }
 
 impl Resume {
     pub fn load(dir: Option<&std::path::Path>) -> Self {
-        let file = dir.map(|d| d.join("resume.json"));
-        let s = file
-            .as_ref()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .filter(|s| !s.text.trim().is_empty())
-            .unwrap_or_default();
-        Self { s: Mutex::new(s), file }
+        let store = dir.map(|d| {
+            JsonStore::load_checked(d.join("resume.json"), false, false, |s: &Settings| !s.text.trim().is_empty())
+        });
+        Self { store, mem: Mutex::new(Settings::default()) }
     }
 
     pub fn get(&self) -> Settings {
-        self.s.lock().unwrap().clone()
+        match &self.store {
+            Some(s) => s.get(),
+            None => lock(&self.mem).clone(),
+        }
     }
 
+    /// Persist first so a disk error never leaves memory out of sync.
     fn set(&self, s: Settings) -> std::io::Result<()> {
-        let mut g = self.s.lock().unwrap();
-        *g = s.clone();
-        let Some(file) = &self.file else { return Ok(()) };
-        crate::config::atomic_write(file, &serde_json::to_vec(&s).unwrap_or_default(), false)
+        match &self.store {
+            Some(store) => store.set(s),
+            None => {
+                *lock(&self.mem) = s;
+                Ok(())
+            }
+        }
     }
 }
 
-/// A session waiting for its limit to reset.
 /// After Baton Touch switched accounts, the continue message waits this long (the switch has reached pi's file).
 pub const BATON_DELAY_MS: u64 = 4_000;
 /// A Claude 429 the numbers do not show as the plan: a short rate limit, waited out this long before asking again.
 pub const RATE_LIMIT_WAIT_MS: u64 = 5 * 60_000;
 
+/// A session waiting for its limit to reset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pending {
     pub at: u64,
@@ -88,6 +91,8 @@ pub struct Pending {
     /// Messages the person sent while the plan was used up, held back to go in its place (pi's `prompt` records,
     /// without their ids). Empty: the chosen continue message goes, and only if the run failed.
     pub held: Vec<serde_json::Value>,
+    /// True while a `Baton::Later` task owns the countdown (switching accounts before `resume_clock` fires).
+    pub later_pending: bool,
 }
 
 impl Pending {
@@ -109,39 +114,15 @@ pub enum Limit {
     Maybe,
 }
 
-/// A run that ended on a usage limit: the error text, the provider, and how sure, if this line says so.
-pub fn limit_error(line: &str) -> Option<(String, Option<String>, Limit)> {
-    let (error, provider) = if line.starts_with(r#"{"type":"message_end""#) && line.contains(r#""stopReason":"error""#) {
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
-        (v["message"]["errorMessage"].as_str()?.to_owned(), v["message"]["provider"].as_str().map(str::to_owned))
-    } else if line.starts_with(r#"{"type":"auto_retry_end""#) && line.contains(r#""success":false"#) {
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
-        (v["finalError"].as_str()?.to_owned(), None)
-    } else {
-        return None;
-    };
-    if is_usage_limit(&error) {
-        Some((error, provider, Limit::Sure))
-    } else if provider.is_some() && maybe_plan_limit(&error) {
-        Some((error, provider, Limit::Maybe))
+/// Classify an already-parsed error message + optional provider as a subscription limit.
+pub fn classify_error(error: &str, provider: Option<&str>) -> Option<Limit> {
+    if is_usage_limit(error) {
+        Some(Limit::Sure)
+    } else if provider.is_some() && maybe_plan_limit(error) {
+        Some(Limit::Maybe)
     } else {
         None
     }
-}
-
-/// The provider and model of a reply (`message_end` of the assistant). They come after the content, so the last
-/// occurrence is theirs.
-pub fn model_of(line: &str) -> Option<(String, String)> {
-    if !line.starts_with(r#"{"type":"message_end""#) || !line.contains(r#""role":"assistant""#) {
-        return None;
-    }
-    let field = |key: &str| {
-        let i = line.rfind(key)? + key.len();
-        let end = line[i..].find('"')?;
-        let v = &line[i..i + end];
-        (!v.is_empty() && v.len() <= 200 && !v.contains('\\')).then(|| v.to_owned())
-    };
-    Some((field(r#""provider":""#)?, field(r#""model":""#)?))
 }
 
 /// A 429 that may be a used-up plan (Claude says "would exceed your account's rate limit").
@@ -162,14 +143,10 @@ pub fn is_usage_limit(error: &str) -> bool {
     e.contains("usage limit") || e.contains("usage_limit") || e.contains("hit your limit") || e.contains("limit reached")
 }
 
-/// "… Try again in ~42 min." → 42 minutes.
-pub fn minutes_in(error: &str) -> Option<u64> {
-    // "again in 37 minutes", "again in 2h 10m", "again in 1 hour 5 minutes", "again in 3 days", "again in 45s".
-    // A number without a unit is minutes; seconds round up to a minute.
-    let lower = error.to_ascii_lowercase();
-    let i = lower.find("again in")?;
-    let rest: Vec<char> = lower[i + 8..].chars().take(60).collect();
-    let (mut total, mut any, mut k) = (0u64, false, 0usize);
+/// Parse a duration starting right after `"again in"`.
+fn parse_duration_minutes(slice: &str) -> Option<u64> {
+    let rest: Vec<char> = slice.chars().take(64).collect();
+    let (mut total_ms, mut any, mut k) = (0.0_f64, false, 0usize);
     loop {
         while k < rest.len() && matches!(rest[k], ' ' | ',' | '~') {
             k += 1;
@@ -180,13 +157,20 @@ pub fn minutes_in(error: &str) -> Option<u64> {
             continue;
         }
         let start = k;
-        while k < rest.len() && rest[k].is_ascii_digit() && k - start < 6 {
+        let mut dots = 0usize;
+        while k < rest.len() && (rest[k].is_ascii_digit() || (rest[k] == '.' && dots == 0 && k > start && rest.get(k + 1).is_some_and(char::is_ascii_digit))) && k - start < 9 {
+            if rest[k] == '.' {
+                dots += 1;
+            }
             k += 1;
         }
         if k == start {
             break;
         }
-        let n: u64 = rest[start..k].iter().collect::<String>().parse().ok()?;
+        let n: f64 = rest[start..k].iter().collect::<String>().parse().ok()?;
+        if !n.is_finite() || n < 0.0 {
+            break;
+        }
         while k < rest.len() && rest[k] == ' ' {
             k += 1;
         }
@@ -195,18 +179,36 @@ pub fn minutes_in(error: &str) -> Option<u64> {
             k += 1;
         }
         let unit: String = rest[unit_start..k].iter().collect();
-        total += match unit.chars().next() {
-            Some('d') => n * 1440,
-            Some('h') => n * 60,
-            Some('s') => n.div_ceil(60),
-            Some('m') if !unit.starts_with("mo") => n,
-            None => n,
+        let ms = match unit.as_str() {
+            "d" | "day" | "days" => n * 1440.0 * 60_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => n * 60.0 * 60_000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" | "" => n * 60_000.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => n * 1_000.0,
+            "ms" | "msec" | "millisecond" | "milliseconds" => n,
             // some other word ("again in 5 tries"): not a time
             _ => break,
         };
+        total_ms += ms;
         any = true;
     }
-    any.then_some(total)
+    if !any {
+        return None;
+    }
+    Some((total_ms / 60_000.0).ceil() as u64)
+}
+
+/// "… Try again in ~42 min." → 42 minutes. Scans every `"again in"` occurrence in case an earlier one had no time.
+pub fn minutes_in(error: &str) -> Option<u64> {
+    let lower = error.to_ascii_lowercase();
+    let mut off = 0;
+    while let Some(rel) = lower[off..].find("again in") {
+        let start = off + rel + 8;
+        if let Some(m) = parse_duration_minutes(&lower[start..]) {
+            return Some(m);
+        }
+        off = start;
+    }
+    None
 }
 
 /// When to send: the reset the error names, else when the window that ran out resets, else in an hour.
@@ -228,7 +230,7 @@ pub struct SetSettings {
 }
 
 pub async fn get_settings(State(app): State<Arc<AppState>>) -> Json<Settings> {
-    Json(app.runtimes.resume.get())
+    Json(app.services.resume.get())
 }
 
 pub async fn set_settings(State(app): State<Arc<AppState>>, Json(req): Json<SetSettings>) -> Response {
@@ -237,10 +239,16 @@ pub async fn set_settings(State(app): State<Arc<AppState>>, Json(req): Json<SetS
         return fail(StatusCode::BAD_REQUEST, "the message must be 1 to 2000 characters");
     }
     let s = Settings { enabled: req.enabled, text: text.to_owned() };
-    if let Err(e) = app.runtimes.resume.set(s.clone()) {
-        tracing::warn!("could not save the continue setting: {e}");
+    let svc = app.services.clone();
+    let save = s.clone();
+    match tokio::task::spawn_blocking(move || svc.resume.set(save)).await {
+        Ok(Ok(())) => Json(s).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("could not save the continue setting: {e}");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save: {e}"))
+        }
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    Json(s).into_response()
 }
 
 #[derive(Deserialize)]
@@ -264,18 +272,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_the_model_of_a_reply() {
-        let l = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"\"model\":\"x\""}],"provider":"anthropic","model":"claude-opus-5-5","usage":{}}}"#;
-        assert_eq!(model_of(l), Some(("anthropic".into(), "claude-opus-5-5".into())));
-        assert_eq!(model_of(r#"{"type":"message_end","message":{"role":"user"}}"#), None);
-    }
-
-    #[test]
     fn reads_the_wait_with_its_units() {
         assert_eq!(minutes_in("Try again in 37 minutes."), Some(37));
         assert_eq!(minutes_in("You've hit your usage limit. Try again in 2h 10m."), Some(130));
         assert_eq!(minutes_in("try again in 1 hour 5 minutes"), Some(65));
         assert_eq!(minutes_in("try again in 1 hour and 5 minutes"), Some(65));
+        assert_eq!(minutes_in("Try again in 1.5 hours"), Some(90));
+        assert_eq!(minutes_in("Try again in 500ms"), Some(1));
+        assert_eq!(minutes_in("Try again in a moment, or try again in 30 minutes"), Some(30));
         assert_eq!(minutes_in("Try again in 3 days"), Some(4320));
         assert_eq!(minutes_in("again in 45s"), Some(1));
         assert_eq!(minutes_in("again in 12"), Some(12));
@@ -287,18 +291,17 @@ mod tests {
 
     #[test]
     fn knows_a_usage_limit_from_other_errors() {
-        let codex = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min."}}"#;
-        assert!(limit_error(codex).is_some());
-        let other = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"503 overloaded"}}"#;
-        assert!(limit_error(other).is_none());
-        let fine = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}"#;
-        assert!(limit_error(fine).is_none());
-        let retried = r#"{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"usage_limit_reached"}"#;
-        assert!(limit_error(retried).is_some());
-        // Claude: a plain 429 that may be the plan; only with a provider to ask
-        let claude = r#"{"type":"message_end","message":{"role":"assistant","provider":"anthropic","stopReason":"error","errorMessage":"Anthropic beta messages request failed: HTTP 429 Too Many Requests: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed your account's rate limit. Please try again later.\"}}"}}"#;
-        assert_eq!(limit_error(claude).map(|x| x.2), Some(Limit::Maybe));
-        assert_eq!(limit_error(codex).map(|x| x.2), Some(Limit::Sure));
+        assert_eq!(classify_error("You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min.", Some("openai-codex")), Some(Limit::Sure));
+        assert_eq!(classify_error("503 overloaded", Some("anthropic")), None);
+        assert_eq!(classify_error("usage_limit_reached", None), Some(Limit::Sure));
+        assert_eq!(
+            classify_error(
+                "Anthropic beta messages request failed: HTTP 429 Too Many Requests: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed your account's rate limit.\"}}",
+                Some("anthropic"),
+            ),
+            Some(Limit::Maybe)
+        );
+        assert_eq!(classify_error("rate_limit_error", None), None);
     }
 
     #[test]

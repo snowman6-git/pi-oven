@@ -16,11 +16,16 @@ mod fs;
 mod git;
 mod events;
 mod model_prefs;
+mod persist;
 mod pins;
+mod proc;
+mod protocol;
 mod models;
 mod runtime;
 mod scope;
 mod selfupdate;
+mod serve;
+mod services;
 mod sessions;
 mod subagents;
 mod lens;
@@ -31,6 +36,7 @@ mod retry;
 mod update;
 mod usage;
 mod usage_stats;
+mod util;
 mod watch;
 mod web;
 mod ws;
@@ -53,6 +59,7 @@ pub struct AppState {
     pub allow_origins: Vec<String>,
     pub sessions_dir: PathBuf,
     pub pi_bin: String,
+    pub services: Arc<services::Services>,
     pub runtimes: Arc<runtime::Manager>,
     pub sessions: sessions::SessionIndex,
     pub usage_stats: usage_stats::UsageIndex,
@@ -60,7 +67,8 @@ pub struct AppState {
     pub root: Option<PathBuf>,
     pub self_update: Arc<selfupdate::SelfUpdate>,
     pub watches: watch::Watches,
-    /// Signals open SSE / WebSocket streams to close immediately on Ctrl+C / SIGTERM.
+    /// Signals open SSE / WebSocket streams and background watchers to stop on Ctrl+C / SIGTERM / self-update reexec.
+    pub shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -74,6 +82,7 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_origin(allowed)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::HeaderName::from_static("x-pi-oven-lang")])
+        .expose_headers([header::HeaderName::from_static("x-total-bytes"), header::RETRY_AFTER])
 }
 
 #[tokio::main]
@@ -122,7 +131,8 @@ async fn main() -> anyhow::Result<()> {
     let token = given_token.or_else(|| generated.then(|| random_hex(16)));
     let secrets: Vec<String> = token.iter().chain(password.iter()).cloned().collect();
 
-    let runtimes = runtime::Manager::new(cfg.clone());
+    let services = services::Services::open(&cfg);
+    let runtimes = runtime::Manager::new(cfg.clone(), services.clone());
     let logins = auth::Auth::open(&secrets);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let app = Arc::new(AppState {
@@ -133,17 +143,20 @@ async fn main() -> anyhow::Result<()> {
         allow_origins: cfg.allow_origins.clone(),
         sessions_dir: cfg.resolved_sessions_dir(),
         pi_bin: cfg.pi_bin.clone(),
+        services: services.clone(),
         runtimes: runtimes.clone(),
         sessions: Default::default(),
         usage_stats: Default::default(),
         root: cfg.root.clone(),
         self_update: Default::default(),
         watches: Default::default(),
+        shutdown_tx: shutdown_tx.clone(),
         shutdown: shutdown_rx.clone(),
     });
-    tokio::spawn(app.self_update.clone().watch());
-    runtimes.accounts.load_numbers();
-    tokio::spawn(usage::watch(runtimes.clone(), cfg.pi_bin.clone()));
+    let self_update = app.self_update.clone();
+    tokio::spawn(self_update.clone().watch(shutdown_rx.clone()));
+    services.accounts.load_numbers();
+    tokio::spawn(usage::watch(services.clone(), cfg.pi_bin.clone(), shutdown_rx.clone()));
 
     let router = Router::new()
         .route("/api/info", get(api::info))
@@ -174,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sessions/pins", get(pins::get).put(pins::set))
         .route("/api/runtimes", get(api::list_runtimes).post(api::create_runtime))
         .route("/api/runtimes/{id}", delete(api::delete_runtime))
-        .route("/api/runtimes/{id}/ws", get(ws::handler))
+        .route("/api/runtimes/{id}/ws", get(ws::handler).connect(ws::handler))
         .route("/api/runtimes/{id}/tasks", get(api::tasks))
         .route("/api/runtimes/{id}/tasks/{task}/output", get(api::task_output))
         .route("/api/runtimes/{id}/restart", axum::routing::post(api::restart_runtime))
@@ -217,20 +230,12 @@ async fn main() -> anyhow::Result<()> {
         .layer(cors(&cfg.allow_origins))
         .with_state(app);
 
+    let mut shutdown_main = shutdown_rx.clone();
     let addr = SocketAddr::new(host, cfg.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     banner(&cfg, addr, token.as_deref(), generated, password.is_some());
 
-    let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
-        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
-            let mut rx = shutdown_rx;
-            while !*rx.borrow() {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-    ));
+    let mut serve = std::pin::pin!(serve::serve(listener, router, shutdown_rx));
     tokio::select! {
         res = &mut serve => { res?; }
         _ = shutdown_signal() => {
@@ -241,8 +246,23 @@ async fn main() -> anyhow::Result<()> {
             });
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serve).await;
         }
+        _ = async {
+            while !*shutdown_main.borrow() {
+                if shutdown_main.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            // Internal shutdown (e.g. self-update restart): drain active connections briefly and release the listener.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), serve).await;
+        }
     }
     runtimes.close_all().await;
+    #[cfg(unix)]
+    if self_update.reexec_requested() {
+        let e = selfupdate::reexec();
+        tracing::error!("could not restart: {e}; the new version runs after a manual restart");
+    }
     Ok(())
 }
 

@@ -22,6 +22,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+use crate::util::{day_ymd, lock, now_ms};
+
 const SERVER_MAX: u64 = 10 * 1024 * 1024;
 const EVENTS_MAX: u64 = 512 * 1024 * 1024;
 const DAY_MS: u64 = 86_400_000;
@@ -46,14 +48,16 @@ impl Rolling {
     }
 
     fn write(&mut self, buf: &[u8]) {
-        if self.size + buf.len() as u64 > SERVER_MAX {
+        if self.file.is_none() {
+            *self = Self::open(self.path.clone());
+        } else if self.size.saturating_add(buf.len() as u64) > SERVER_MAX {
             self.file = None;
             let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
             *self = Self::open(self.path.clone());
         }
         if let Some(f) = self.file.as_mut() {
             if f.write_all(buf).is_ok() {
-                self.size += buf.len() as u64;
+                self.size = self.size.saturating_add(buf.len() as u64);
             }
         }
     }
@@ -73,9 +77,7 @@ impl ServerLog {
 
 impl Write for ServerLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Ok(mut r) = self.0.lock() {
-            r.write(buf);
-        }
+        lock(&self.0).write(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -94,8 +96,7 @@ struct Daily {
 static EVENTS: OnceLock<Mutex<Daily>> = OnceLock::new();
 
 fn day_name(day: u64) -> String {
-    let (y, m, d, ..) = crate::branch::civil(day * DAY_MS);
-    format!("events-{y:04}-{m:02}-{d:02}.jsonl")
+    format!("events-{}.jsonl", day_ymd(day as i64))
 }
 
 /// The day files over `max` bytes together: the oldest go until they fit (today's never). Only our own files.
@@ -127,7 +128,7 @@ pub fn event(kind: &str, mut fields: serde_json::Value) {
     if cfg!(test) {
         return;
     }
-    let now = crate::runtime::now_ms();
+    let now = now_ms();
     if !fields.is_object() {
         fields = serde_json::json!({ "value": fields });
     }
@@ -136,7 +137,7 @@ pub fn event(kind: &str, mut fields: serde_json::Value) {
     let mut line = fields.to_string();
     line.push('\n');
     let cell = EVENTS.get_or_init(|| Mutex::new(Daily { dir: dir(), day: 0, file: None }));
-    let Ok(mut g) = cell.lock() else { return };
+    let mut g = lock(cell);
     let today = now / DAY_MS;
     if g.day != today || g.file.is_none() {
         let _ = std::fs::create_dir_all(&g.dir);
@@ -214,47 +215,6 @@ pub struct Reply {
     pub error: Option<String>,
 }
 
-/// pi's `message_end` of an assistant reply. Only the small fields at its end are read; the content is skipped by
-/// serde without being kept.
-pub fn reply_of(line: &str) -> Option<Reply> {
-    if !line.starts_with(r#"{"type":"message_end""#) || !line.contains(r#""role":"assistant""#) {
-        return None;
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Usage {
-        #[serde(default)]
-        input: u64,
-        #[serde(default)]
-        output: u64,
-        #[serde(default)]
-        cache_read: u64,
-        #[serde(default)]
-        cache_write: u64,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Msg {
-        role: String,
-        provider: Option<String>,
-        model: Option<String>,
-        stop_reason: Option<String>,
-        usage: Option<Usage>,
-        error_message: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct End {
-        message: Msg,
-    }
-    let end: End = serde_json::from_str(line).ok()?;
-    let m = end.message;
-    if m.role != "assistant" {
-        return None;
-    }
-    let u = m.usage.unwrap_or(Usage { input: 0, output: 0, cache_read: 0, cache_write: 0 });
-    Some(Reply { provider: m.provider, model: m.model, stop: m.stop_reason, input: u.input, output: u.output, read: u.cache_read, write: u.cache_write, error: m.error_message })
-}
-
 /// The prompt cache broke: within the hour the cache lasts, a prompt at least as big as the last one read less than
 /// half of it from the cache and wrote the rest again. (A cache written with the short 5-minute life is read as broken
 /// after 5 minutes too, which is what it costs.)
@@ -289,8 +249,9 @@ impl Replies {
             v["req"] = q;
         }
         event("reply", v);
-        if ok && r.read + r.write + r.input > 0 {
-            self.last = Some((r.read + r.write + r.input, now));
+        let prompt_tokens = r.read.saturating_add(r.write).saturating_add(r.input);
+        if ok && prompt_tokens > 0 {
+            self.last = Some((prompt_tokens, now));
         }
         broke
     }
@@ -302,15 +263,6 @@ mod tests {
 
     fn reply(read: u64, write: u64) -> Reply {
         Reply { provider: None, model: None, stop: Some("toolUse".into()), input: 4, output: 100, read, write, error: None }
-    }
-
-    #[test]
-    fn reads_a_reply_without_its_content() {
-        let l = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"\"role\":\"user\""}],"provider":"anthropic","model":"claude-sonnet-5-5","usage":{"input":4,"output":1130,"cacheRead":24946,"cacheWrite":137601,"totalTokens":163681,"cost":{"total":1}},"stopReason":"toolUse"}}"#;
-        let r = reply_of(l).unwrap();
-        assert_eq!((r.read, r.write, r.output), (24946, 137601, 1130));
-        assert_eq!(r.model.as_deref(), Some("claude-sonnet-5-5"));
-        assert!(reply_of(r#"{"type":"message_end","message":{"role":"user","content":"x"}}"#).is_none());
     }
 
     #[test]

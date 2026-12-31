@@ -16,18 +16,36 @@ pub struct Listing {
     pub is_git: bool,
 }
 
-/// `root`: no way up from there.
+const MAX_DIRS: usize = 2000;
+const MAX_SCAN: usize = 20_000;
+
+/// `root`: no way up from there, and symlinks leaving `root` are omitted.
 pub fn list_dirs(path: &Path, hidden: bool, root: Option<&Path>) -> std::io::Result<Listing> {
     let path: PathBuf = path.canonicalize()?;
     let mut entries: Vec<DirEntry> = std::fs::read_dir(&path)?
         .flatten()
-        .filter(|e| e.path().is_dir())
+        .take(MAX_SCAN)
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            (hidden || !name.starts_with('.')).then(|| DirEntry { path: e.path().to_string_lossy().into_owned(), name })
+            if !hidden && name.starts_with('.') {
+                return None;
+            }
+            let p = e.path();
+            // Avoid extra stat() syscalls on non-symlink regular files; follow symlinks only when needed.
+            let is_dir = match e.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => p.is_dir(),
+                Ok(_) => false,
+                Err(_) => p.is_dir(),
+            };
+            if !is_dir || (root.is_some() && !crate::scope::allows(root, &p)) {
+                return None;
+            }
+            Some(DirEntry { path: p.to_string_lossy().into_owned(), name })
         })
         .collect();
-    entries.sort_by_key(|e| e.name.to_lowercase());
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    entries.truncate(MAX_DIRS);
     Ok(Listing {
         parent: path.parent().filter(|_| root != Some(path.as_path())).map(|p| p.to_string_lossy().into_owned()),
         is_git: path.join(".git").exists(),

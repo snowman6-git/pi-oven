@@ -23,7 +23,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncReadExt, process::Command};
 
-use crate::{api::fail, AppState};
+use crate::{api::fail, scope::safe_rel_path, AppState};
 
 const MAX_OUTPUT: usize = 1_000_000;
 const MAX_FILES: usize = 500;
@@ -60,11 +60,6 @@ async fn git(dir: &Path, args: &[&str]) -> Result<(Vec<u8>, bool), String> {
     }
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.map_err(|_| "git did not exit")?.map_err(|e| e.to_string())?;
     if status.success() { Ok((buf, false)) } else { Err(format!("git exited with {status}")) }
-}
-
-/// A path git will be handed after `--`: relative, no way up.
-pub fn safe_rel_path(p: &str) -> bool {
-    !p.is_empty() && !p.contains('\0') && !p.starts_with('/') && !p.starts_with('\\') && !p.split(['/', '\\']).any(|c| c == "..")
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -129,11 +124,17 @@ pub fn parse_numstat(raw: &[u8]) -> Vec<(String, Option<u32>, Option<u32>)> {
 /// A new file as a diff, for files git does not know yet.
 fn untracked_diff(root: &Path, rel: &str) -> String {
     use std::io::Read;
+    if crate::util::has_git_component(Path::new(rel)) {
+        return String::new();
+    }
     // A link is followed only while it stays inside the repository (as the file API does), and only the
     // first part of a big file is read: the diff shows MAX_DIFF_LINES lines at most anyway.
     let (Ok(base), Ok(path)) = (root.canonicalize(), root.join(rel).canonicalize()) else { return String::new() };
     if !path.starts_with(&base) {
         return format!("Link outside the repository: {rel}\n");
+    }
+    if path.strip_prefix(&base).is_ok_and(crate::util::has_git_component) {
+        return String::new();
     }
     if !path.is_file() {
         return String::new();
@@ -147,14 +148,18 @@ fn untracked_diff(root: &Path, rel: &str) -> String {
         return format!("Binary file {rel} (new)\n");
     }
     let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().take(MAX_DIFF_LINES).collect();
+    let mut lines: Vec<&str> = text.lines().take(MAX_DIFF_LINES + 1).collect();
+    let more_lines = lines.len() > MAX_DIFF_LINES;
+    if more_lines {
+        lines.truncate(MAX_DIFF_LINES);
+    }
     let mut out = format!("--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n", lines.len());
     for l in &lines {
         out.push('+');
         out.push_str(l);
         out.push('\n');
     }
-    if text.lines().count() > lines.len() || bytes.len() as u64 >= UNTRACKED_READ {
+    if more_lines || bytes.len() as u64 >= UNTRACKED_READ {
         out.push_str("\\ (the rest of the file is not shown)\n");
     }
     out
@@ -165,10 +170,12 @@ fn untracked_diff(root: &Path, rel: &str) -> String {
 type LineCache = HashMap<std::path::PathBuf, (std::time::SystemTime, u64, Option<u32>)>;
 static LINE_CACHE: LazyLock<Mutex<LineCache>> = LazyLock::new(Default::default);
 
-fn count_lines(root: &Path, rel: &str) -> Option<u32> {
-    let base = root.canonicalize().ok()?;
-    let path = root.join(rel).canonicalize().ok()?;
-    if !path.starts_with(&base) {
+fn count_lines(base: &Path, rel: &str) -> Option<u32> {
+    if crate::util::has_git_component(Path::new(rel)) {
+        return None;
+    }
+    let path = base.join(rel).canonicalize().ok()?;
+    if !path.starts_with(base) || path.strip_prefix(base).is_ok_and(crate::util::has_git_component) {
         return None;
     }
     let meta = std::fs::metadata(&path).ok()?;
@@ -176,14 +183,15 @@ fn count_lines(root: &Path, rel: &str) -> Option<u32> {
         return None;
     }
     let stamp = (meta.modified().ok()?, meta.len());
-    if let Some(&(m, l, n)) = LINE_CACHE.lock().ok()?.get(&path) {
+    if let Some(&(m, l, n)) = crate::util::lock(&LINE_CACHE).get(&path) {
         if (m, l) == stamp {
             return n;
         }
     }
     let bytes = std::fs::read(&path).ok()?;
     let n = (!bytes.contains(&0)).then(|| String::from_utf8_lossy(&bytes).lines().count() as u32);
-    if let Ok(mut c) = LINE_CACHE.lock() {
+    {
+        let mut c = crate::util::lock(&LINE_CACHE);
         if c.len() > 5000 {
             c.clear();
         }
@@ -199,8 +207,14 @@ async fn repo_root(app: &AppState, cwd: &Path) -> Option<std::path::PathBuf> {
         return None;
     }
     let top = std::path::PathBuf::from(s);
-    if !crate::scope::allows(app.root.as_deref(), &top) {
-        return None;
+    if let Some(root) = app.root.clone() {
+        let top2 = top.clone();
+        let ok = tokio::task::spawn_blocking(move || crate::scope::allows(Some(&root), &top2))
+            .await
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
     }
     Some(top)
 }
@@ -252,10 +266,10 @@ pub async fn status(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<Strin
     let Some(root) = repo_root(&app, &cwd).await else {
         return Json(Overview { repo: false, branch: None, root: None, files: vec![], truncated: false, commits: vec![] }).into_response();
     };
-    let (branch_res, status_res, head_ok, log_res) = tokio::join!(
+    let (branch_res, status_res, numstat_res, log_res) = tokio::join!(
         git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
         git(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored"]),
-        has_head(&root),
+        git(&root, &["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "HEAD", "--"]),
         git(&root, &["log", "-n", "8", "-z", "--format=%h%x1f%s%x1f%ct"]),
     );
     let branch = branch_res.ok().map(|(o, _)| String::from_utf8_lossy(&o).trim().to_owned()).filter(|b| !b.is_empty());
@@ -266,20 +280,23 @@ pub async fn status(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<Strin
     files.sort_by_key(|f| f.status == '!'); // ignored files last, so they never push real changes out
     let truncated = files.len() > MAX_FILES;
     files.truncate(MAX_FILES);
-    if head_ok {
-        if let Ok((out, _)) = git(&root, &["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "HEAD", "--"]).await {
-            for (path, a, r) in parse_numstat(&out) {
-                if let Some(f) = files.iter_mut().find(|f| f.path == path) {
-                    (f.added, f.removed) = (a, r);
-                }
+    if let Ok((out, _)) = numstat_res {
+        let index: HashMap<String, usize> = files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+        for (path, a, r) in parse_numstat(&out) {
+            if let Some(&i) = index.get(&path) {
+                (files[i].added, files[i].removed) = (a, r);
             }
         }
     }
     let root2 = root.clone();
     let files = tokio::task::spawn_blocking(move || {
-        for f in files.iter_mut().filter(|f| f.status == '?' || (f.status == 'A' && f.added.is_none())) {
-            f.added = count_lines(&root2, &f.path);
-            f.removed = Some(0);
+        if let Ok(base) = root2.canonicalize() {
+            for f in files.iter_mut().filter(|f| f.status == '?' || (f.status == 'A' && f.added.is_none())) {
+                f.added = count_lines(&base, &f.path);
+                if f.added.is_some() {
+                    f.removed = Some(0);
+                }
+            }
         }
         files
     })
@@ -301,14 +318,20 @@ pub async fn diff(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String>
     if !safe_rel_path(&q.path) {
         return fail(StatusCode::BAD_REQUEST, "bad path");
     }
+    if crate::util::has_git_component(Path::new(&q.path)) {
+        return fail(StatusCode::FORBIDDEN, "protected");
+    }
     let cwd = match runtime_cwd(&app, &id).await {
         Ok(c) => c,
         Err((code, msg)) => return fail(code, msg),
     };
     let Some(root) = repo_root(&app, &cwd).await else { return fail(StatusCode::NOT_FOUND, "not a git repository") };
-    let tracked = git(&root, &["ls-files", "--error-unmatch", "--", &q.path]).await.is_ok();
+    let head = has_head(&root).await;
+    // A staged deletion (`git rm`) is gone from the index (`ls-files` exits 1) but still exists in HEAD.
+    let tracked = git(&root, &["ls-files", "--error-unmatch", "--", &q.path]).await.is_ok()
+        || (head && git(&root, &["ls-tree", "--name-only", "HEAD", "--", &q.path]).await.is_ok_and(|(o, _)| !o.is_empty()));
     let text = if tracked {
-        let base: &[&str] = if has_head(&root).await { &["diff", "HEAD"] } else { &["diff", "--cached"] };
+        let base: &[&str] = if head { &["diff", "HEAD"] } else { &["diff", "--cached"] };
         let mut args: Vec<&str> = base.to_vec();
         args.extend(["--no-ext-diff", "--no-textconv", "-U3", "--", &q.path]);
         match git(&root, &args).await {
@@ -328,51 +351,29 @@ pub async fn diff(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String>
     ([("content-type", "text/plain; charset=utf-8")], text).into_response()
 }
 
-/// Runs a `git` command that changes something; returns (succeeded, stdout and stderr together).
+/// Runs a `git` command that changes something; drains pipes to EOF without SIGPIPE and returns (succeeded, output).
 async fn git_write(dir: &Path, args: &[&str], stdin: Option<&str>) -> Result<(bool, String), String> {
-    use tokio::io::AsyncWriteExt;
-    let mut child = Command::new("git")
-        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "color.ui=never", "-c", "core.quotepath=off"])
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "color.ui=never", "-c", "core.quotepath=off"])
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1") // `app/[id]/page.tsx` is a name, not a pattern
-        .env("GIT_EDITOR", "true")
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("could not run git: {e}"))?;
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        let _ = pipe.write_all(text.as_bytes()).await;
-    }
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let collect = async {
-        let read_cap = |mut pipe: Option<tokio::process::ChildStdout>| async move {
-            let mut buf = Vec::new();
-            if let Some(p) = pipe.as_mut() {
-                let _ = p.take(MAX_OUTPUT as u64).read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let read_err = |mut pipe: Option<tokio::process::ChildStderr>| async move {
-            let mut buf = Vec::new();
-            if let Some(p) = pipe.as_mut() {
-                let _ = p.take(MAX_OUTPUT as u64).read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let (o, e) = tokio::join!(read_cap(stdout.take()), read_err(stderr.take()));
-        let status = child.wait().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>((status, o, e))
-    };
-    let (status, o, e) = tokio::time::timeout(Duration::from_secs(60), collect).await.map_err(|_| "git took too long")??;
-    let mut text = String::from_utf8_lossy(&o).into_owned();
-    text.push_str(&String::from_utf8_lossy(&e));
+        .env("GIT_EXTERNAL_DIFF", "")
+        .env("GIT_EDITOR", "true");
+    let res = crate::proc::run_capped(
+        &mut cmd,
+        stdin.map(str::as_bytes),
+        MAX_OUTPUT,
+        crate::proc::Capture::Head,
+        Duration::from_secs(60),
+    )
+    .await
+    .map_err(|e| if e == "command timed out" { "git took too long".to_owned() } else { format!("could not run git: {e}") })?;
+    let mut text = String::from_utf8_lossy(&res.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&res.stderr));
     text.truncate(text.char_indices().nth(8000).map_or(text.len(), |(i, _)| i));
-    Ok((status.success(), text.trim().to_owned()))
+    Ok((res.status.success(), text.trim().to_owned()))
 }
 
 #[derive(Deserialize)]
@@ -421,7 +422,7 @@ pub async fn commit(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<Strin
     };
     let Some(root) = repo_root(&app, &cwd).await else { return fail(StatusCode::NOT_FOUND, "not a git repository") };
     // `diff --cached --quiet` exits 0 when the index matches HEAD: nothing to commit.
-    if matches!(git_write(&root, &["diff", "--cached", "--quiet"], None).await, Ok((true, _))) {
+    if matches!(git_write(&root, &["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"], None).await, Ok((true, _))) {
         return fail(StatusCode::CONFLICT, "nothing is staged");
     }
     match git_write(&root, &["commit", "-F", "-"], Some(message)).await {

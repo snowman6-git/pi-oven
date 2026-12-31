@@ -57,18 +57,32 @@ enum Msg {
 
 impl Watches {
     /// The watcher of a folder, as long as the returned handle is kept.
+    /// Does not hold `self.hubs` while spawning/initializing the watcher thread so slow `git rev-parse` calls in one
+    /// workspace never block other sessions from attaching.
     pub fn of(&self, cwd: &Path) -> Option<Arc<Hub>> {
         let root = cwd.canonicalize().ok().filter(|p| p.is_dir())?;
-        let mut hubs = self.hubs.lock().unwrap();
-        hubs.retain(|_, w| w.strong_count() > 0);
-        if let Some(h) = hubs.get(&root).and_then(Weak::upgrade) {
-            return Some(h);
+        {
+            let mut hubs = crate::util::lock(&self.hubs);
+            hubs.retain(|_, w| w.strong_count() > 0);
+            if let Some(h) = hubs.get(&root).and_then(Weak::upgrade) {
+                return Some(h);
+            }
         }
         let (tx, rx) = mpsc::channel();
         let (out, _) = broadcast::channel(64);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
         let hub = Arc::new(Hub { out: out.clone(), stop: tx.clone() });
         let at = root.clone();
-        std::thread::Builder::new().name("watch".into()).spawn(move || run(at, tx, rx, out)).ok()?;
+        std::thread::Builder::new().name("watch".into()).spawn(move || run(at, tx, rx, out, ready_tx)).ok()?;
+        // Wait for watcher initialization outside the lock so a failed watcher is never cached as a dead Hub.
+        if !ready_rx.recv().unwrap_or(false) {
+            return None;
+        }
+        let mut hubs = crate::util::lock(&self.hubs);
+        if let Some(existing) = hubs.get(&root).and_then(Weak::upgrade) {
+            // Another thread raced us and won; dropping `hub` cleanly stops our duplicate watcher thread.
+            return Some(existing);
+        }
         hubs.insert(root, Arc::downgrade(&hub));
         Some(hub)
     }
@@ -93,7 +107,7 @@ struct Tree {
     full: bool,
 }
 
-fn run(root: PathBuf, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, out: broadcast::Sender<Arc<str>>) {
+fn run(root: PathBuf, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, out: broadcast::Sender<Arc<str>>, ready: mpsc::SyncSender<bool>) {
     let w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
         if let Ok(ev) = ev {
             let _ = tx.send(Msg::Fs(ev));
@@ -101,14 +115,23 @@ fn run(root: PathBuf, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, out: broad
     });
     let mut w = match w {
         Ok(w) => w,
-        Err(e) => return tracing::debug!("cannot watch {}: {e}", root.display()),
+        Err(e) => {
+            let _ = ready.send(false);
+            return tracing::debug!("cannot watch {}: {e}", root.display());
+        }
     };
     let mut tree = Tree { git: is_git(&root), root: root.clone(), dirs: HashSet::new(), files: HashMap::new(), full: false };
     // one watch for everything where the system has such a thing; a watch per folder on Linux
     if !cfg!(target_os = "linux") && w.watch(&root, RecursiveMode::Recursive).is_err() {
+        let _ = ready.send(false);
         return;
     }
-    tree.take(&mut w, vec![root]);
+    let _ = ready.send(true);
+    let mut stopped = false;
+    tree.take(&mut w, vec![root], Some(&rx), &mut stopped);
+    if stopped {
+        return;
+    }
 
     let mut window = Duration::from_millis(120);
     loop {
@@ -119,8 +142,12 @@ fn run(root: PathBuf, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, out: broad
             Msg::Fs(ev) => {
                 lost |= ev.need_rescan();
                 // a file read or its mode changed is no news; a size or time that did not change is dropped below
-                if !matches!(ev.kind, EventKind::Access(_)) && touched.len() < 5000 {
-                    touched.extend(ev.paths);
+                if !matches!(ev.kind, EventKind::Access(_)) {
+                    if touched.len() < 5000 {
+                        touched.extend(ev.paths);
+                    } else {
+                        lost = true;
+                    }
                 }
                 true
             }
@@ -141,11 +168,21 @@ fn run(root: PathBuf, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, out: broad
             }
         }
         if lost {
+            if cfg!(target_os = "linux") {
+                for d in tree.dirs.drain() {
+                    let _ = w.unwatch(&d);
+                }
+            } else {
+                tree.dirs.clear();
+            }
             let roots = vec![tree.root.clone()];
             tree.files.clear();
-            tree.dirs.clear();
             tree.full = false;
-            tree.take(&mut w, roots);
+            let mut stopped = false;
+            tree.take(&mut w, roots, Some(&rx), &mut stopped);
+            if stopped {
+                return;
+            }
         }
         let (told, more) = tree.look(&mut w, touched);
         if !told.is_empty() || lost {
@@ -193,31 +230,45 @@ impl Tree {
 
     /// Inside a folder that is not looked into (the parts above the last name).
     fn outside(&self, rel: &str) -> bool {
-        let mut parts: Vec<&str> = rel.split('/').collect();
-        parts.pop();
-        parts.iter().any(|n| self.skips(n))
+        match rel.rsplit_once('/') {
+            Some((parent, _)) => parent.split('/').any(|n| self.skips(n)),
+            None => false,
+        }
     }
 
     /// Watches these folders and all below, nearest first. Returns the files met that were not known.
-    fn take(&mut self, w: &mut dyn Watcher, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    fn take(&mut self, w: &mut dyn Watcher, roots: Vec<PathBuf>, stop_rx: Option<&mpsc::Receiver<Msg>>, stopped: &mut bool) -> Vec<PathBuf> {
         let mut met = Vec::new();
         let mut level: VecDeque<PathBuf> = roots.into();
         while !level.is_empty() {
             let mut below = Vec::new();
+            let mut seen_files: Vec<(PathBuf, Stamp)> = Vec::new();
             for d in level.drain(..) {
+                if let Some(rx) = stop_rx {
+                    while let Ok(m) = rx.try_recv() {
+                        if matches!(m, Msg::Stop) {
+                            *stopped = true;
+                            return met;
+                        }
+                    }
+                }
                 if self.full || self.dirs.len() >= self.cap() {
-                    return met;
+                    break;
                 }
                 if self.dirs.contains(&d) {
                     continue;
                 }
-                if cfg!(target_os = "linux") && w.watch(&d, RecursiveMode::NonRecursive).is_err() {
-                    // gone meanwhile, or the system's limit: only the second is for good
-                    if d.is_dir() {
-                        self.full = true;
-                        return met;
+                if cfg!(target_os = "linux") {
+                    if let Err(err) = w.watch(&d, RecursiveMode::NonRecursive) {
+                        // A single unreadable folder (EACCES) or vanished dir must not abort watching the rest of the tree.
+                        let limit_hit = matches!(&err.kind, notify::ErrorKind::MaxFilesWatch)
+                            || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28) || io.kind() == std::io::ErrorKind::OutOfMemory);
+                        if limit_hit {
+                            self.full = true;
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 self.dirs.insert(d.clone());
                 let Ok(list) = fs::read_dir(&d) else { continue };
@@ -227,10 +278,25 @@ impl Tree {
                         if !self.skips(&e.file_name().to_string_lossy()) {
                             below.push(e.path());
                         }
-                    } else if self.files.len() < MAX_KNOWN && self.files.insert(e.path(), stamp(&m)).is_none() {
-                        met.push(e.path());
+                    } else if !self.files.contains_key(&e.path()) {
+                        seen_files.push((e.path(), stamp(&m)));
                     }
                 }
+            }
+            if !seen_files.is_empty() {
+                let paths: Vec<PathBuf> = seen_files.iter().map(|(p, _)| p.clone()).collect();
+                let ignored = self.ignored(&paths);
+                for (p, s) in seen_files {
+                    if ignored.contains(&p) || self.files.len() >= MAX_KNOWN {
+                        continue;
+                    }
+                    if self.files.insert(p.clone(), s).is_none() {
+                        met.push(p);
+                    }
+                }
+            }
+            if self.full || self.dirs.len() >= self.cap() {
+                return met;
             }
             let ignored = self.ignored(&below);
             below.retain(|d| !ignored.contains(d));
@@ -239,9 +305,24 @@ impl Tree {
         met
     }
 
+    fn drop_dir(&mut self, w: &mut dyn Watcher, p: &Path) {
+        let gone_dirs: Vec<PathBuf> = self.dirs.iter().filter(|d| d.starts_with(p)).cloned().collect();
+        if cfg!(target_os = "linux") {
+            let _ = w.unwatch(p);
+            for d in &gone_dirs {
+                let _ = w.unwatch(d);
+            }
+        }
+        for d in gone_dirs {
+            self.dirs.remove(&d);
+        }
+        self.files.retain(|f, _| !f.starts_with(p));
+    }
+
     /// What became of these paths.
     fn look(&mut self, w: &mut dyn Watcher, touched: BTreeSet<PathBuf>) -> (Vec<(String, Kind, bool)>, bool) {
         let mut found: Vec<(PathBuf, Kind, bool)> = Vec::new();
+        let mut pending_new: Vec<(PathBuf, Stamp)> = Vec::new();
         let mut fresh = Vec::new();
         for p in touched {
             let Some(rel) = self.rel(&p) else { continue };
@@ -250,32 +331,52 @@ impl Tree {
             }
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() => {
+                    // File replaced by a directory at the same path: drop stale file entry first.
+                    if self.files.remove(&p).is_some() {
+                        found.push((p.clone(), Kind::Gone, false));
+                    }
                     if !self.dirs.contains(&p) && !self.skips(&p.file_name().unwrap_or_default().to_string_lossy()) {
                         fresh.push(p);
                     }
                 }
                 Ok(m) => {
+                    // Directory replaced by a file at the same path: unwatch old dir tree so watches never leak.
+                    if self.dirs.remove(&p) {
+                        self.drop_dir(w, &p);
+                        found.push((p.clone(), Kind::Gone, true));
+                    }
                     let s = stamp(&m);
                     if self.files.contains_key(&p) {
                         if self.files.insert(p.clone(), s) != Some(s) {
                             found.push((p, Kind::Mod, false));
                         }
                     } else {
-                        if self.files.len() < MAX_KNOWN {
-                            self.files.insert(p.clone(), s);
-                        }
-                        found.push((p, Kind::New, false));
+                        pending_new.push((p, s));
                     }
                 }
                 Err(_) => {
                     if self.files.remove(&p).is_some() {
                         found.push((p, Kind::Gone, false));
                     } else if self.dirs.remove(&p) {
-                        self.dirs.retain(|d| !d.starts_with(&p));
-                        self.files.retain(|f, _| !f.starts_with(&p));
+                        self.drop_dir(w, &p);
                         found.push((p, Kind::Gone, true));
                     }
                 }
+            }
+        }
+        // Check gitignore BEFORE inserting new files into `self.files`, so deleting an ignored file never emits `gone`
+        // or consumes `MAX_KNOWN`.
+        if !pending_new.is_empty() {
+            let paths: Vec<PathBuf> = pending_new.iter().map(|(p, _)| p.clone()).collect();
+            let ignored = self.ignored(&paths);
+            for (p, s) in pending_new {
+                if ignored.contains(&p) {
+                    continue;
+                }
+                if self.files.len() < MAX_KNOWN {
+                    self.files.insert(p.clone(), s);
+                }
+                found.push((p, Kind::New, false));
             }
         }
         if !fresh.is_empty() {
@@ -283,11 +384,14 @@ impl Tree {
             fresh.retain(|d| !ignored.contains(d));
             found.extend(fresh.iter().map(|d| (d.clone(), Kind::New, true)));
             // what was put in before it was watched
-            found.extend(self.take(w, fresh).into_iter().map(|f| (f, Kind::New, false)));
+            let mut ignore_stop = false;
+            found.extend(self.take(w, fresh, None, &mut ignore_stop).into_iter().map(|f| (f, Kind::New, false)));
         }
-        let names: Vec<PathBuf> = found.iter().filter(|f| f.1 != Kind::Gone && !f.2).map(|f| f.0.clone()).collect();
-        let ignored = self.ignored(&names);
-        found.retain(|f| !ignored.contains(&f.0));
+        let names: Vec<PathBuf> = found.iter().filter(|f| f.1 == Kind::Mod && !f.2).map(|f| f.0.clone()).collect();
+        if !names.is_empty() {
+            let ignored = self.ignored(&names);
+            found.retain(|f| !ignored.contains(&f.0));
+        }
         let more = found.len() > MAX_TOLD;
         found.truncate(MAX_TOLD);
         (found.into_iter().filter_map(|(p, k, d)| self.rel(&p).map(|r| (r, k, d))).collect(), more)
@@ -295,6 +399,8 @@ impl Tree {
 
     /// Those of the paths git ignores. (`check-ignore` reads the ignore rules and runs nothing.)
     fn ignored(&self, paths: &[PathBuf]) -> HashSet<PathBuf> {
+        const MAX_IGNORE_OUT: u64 = 4 << 20;
+        const IGNORE_TIMEOUT: Duration = Duration::from_secs(5);
         if !self.git || paths.is_empty() {
             return HashSet::new();
         }
@@ -305,22 +411,42 @@ impl Tree {
                 input.push(0);
             }
         }
+        if input.is_empty() {
+            return HashSet::new();
+        }
         let Ok(mut child) = git(&self.root).args(["check-ignore", "--stdin", "-z"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
             return HashSet::new();
         };
-        // written from aside: git answers as it reads, and both pipes full would wait on each other for good
         let sink = child.stdin.take();
         let Ok(feed) = std::thread::Builder::new().name("watch-git".into()).spawn(move || sink.map(|mut s| s.write_all(&input))) else {
             let _ = child.kill();
             let _ = child.wait();
             return HashSet::new();
         };
-        let mut out = Vec::new();
-        if let Some(mut o) = child.stdout.take() {
-            let _ = o.read_to_end(&mut out);
-        }
+        let (done_tx, done_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let stdout = child.stdout.take();
+        let reader = std::thread::Builder::new().name("watch-git-out".into()).spawn(move || {
+            let mut out = Vec::new();
+            if let Some(o) = stdout {
+                let _ = o.take(MAX_IGNORE_OUT).read_to_end(&mut out);
+            }
+            let _ = done_tx.send(out);
+        });
+        let out = match done_rx.recv_timeout(IGNORE_TIMEOUT) {
+            Ok(out) => {
+                let _ = child.wait();
+                out
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Vec::new()
+            }
+        };
         let _ = feed.join();
-        let _ = child.wait();
+        if let Ok(r) = reader {
+            let _ = r.join();
+        }
         out.split(|b| *b == 0).filter(|s| !s.is_empty()).filter_map(|s| std::str::from_utf8(s).ok()).map(|s| self.root.join(s)).collect()
     }
 }
@@ -338,7 +464,21 @@ fn git(dir: &Path) -> Command {
 }
 
 fn is_git(dir: &Path) -> bool {
-    git(dir).args(["rev-parse", "--is-inside-work-tree"]).status().is_ok_and(|s| s.success())
+    let Ok(mut child) = git(dir).args(["rev-parse", "--is-inside-work-tree"]).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn stamp(m: &fs::Metadata) -> Stamp {

@@ -14,7 +14,10 @@ use std::{
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::UNIX_EPOCH,
 };
+
+use crate::util::{day_ymd, lock, millis};
 
 const MAX_DAYS: usize = 400;
 const DAY_MS: i64 = 86_400_000;
@@ -44,6 +47,7 @@ struct Sum {
 
 #[derive(Clone, Default)]
 struct FileUsage {
+    mtime: u64,
     size: u64,
     /// bytes read, up to the last whole line
     at: u64,
@@ -56,22 +60,91 @@ pub struct UsageIndex {
     cache: Mutex<HashMap<PathBuf, FileUsage>>,
 }
 
-fn num(v: &Value, k: &str) -> u64 {
-    v.get(k).and_then(Value::as_f64).map_or(0, |n| n.max(0.0) as u64)
+/// Zero-allocation deserializer matching `serde_json::Value::as_f64` (returns `None` on null or non-numeric types).
+fn opt_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<f64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("optional number")
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> { Ok(Some(v)) }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(Some(v as f64)) }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(Some(v as f64)) }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> { d.deserialize_any(self) }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(V)
+}
+
+#[derive(Deserialize)]
+struct RawMsgLine {
+    message: Option<RawAssistantMsg>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAssistantMsg {
+    role: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    #[serde(default, deserialize_with = "opt_f64")]
+    timestamp: Option<f64>,
+    response_id: Option<String>,
+    usage: Option<RawUsage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawUsage {
+    #[serde(default, deserialize_with = "opt_f64")]
+    input: Option<f64>,
+    #[serde(default, deserialize_with = "opt_f64")]
+    output: Option<f64>,
+    #[serde(default, deserialize_with = "opt_f64")]
+    cache_read: Option<f64>,
+    #[serde(default, deserialize_with = "opt_f64")]
+    cache_write: Option<f64>,
+    cost: Option<RawCostField>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCostField {
+    Obj {
+        #[serde(default, deserialize_with = "opt_f64")]
+        total: Option<f64>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+fn non_neg(v: Option<f64>) -> u64 {
+    v.map_or(0, |n| n.max(0.0) as u64)
 }
 
 fn entry_of(line: &str) -> Option<Entry> {
-    let v: Value = serde_json::from_str(line).ok()?;
-    let m = v.get("message")?;
-    if m.get("role")?.as_str()? != "assistant" {
+    // Typed deserialize skips `message.content` (thinking, tool arguments, base64 images) without DOM allocation.
+    let m = serde_json::from_str::<RawMsgLine>(line).ok()?.message?;
+    if m.role.as_deref()? != "assistant" {
         return None;
     }
-    let u = m.get("usage")?;
-    let provider = m.get("provider")?.as_str()?.to_owned();
-    let model = m.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
-    let ts = m.get("timestamp").and_then(Value::as_f64)? as i64;
-    let (input, output, cache_read, cache_write) = (num(u, "input"), num(u, "output"), num(u, "cacheRead"), num(u, "cacheWrite"));
-    let key = match m.get("responseId").and_then(Value::as_str) {
+    let u = m.usage?;
+    let provider = m.provider?;
+    let model = m.model.unwrap_or_default();
+    let ts = m.timestamp? as i64;
+    let (input, output, cache_read, cache_write) = (non_neg(u.input), non_neg(u.output), non_neg(u.cache_read), non_neg(u.cache_write));
+    let key = match m.response_id.as_deref() {
         Some(id) if !id.is_empty() => format!("id:{id}"),
         _ => format!("{provider}|{model}|{ts}|{output}|{cache_read}"),
     };
@@ -79,12 +152,15 @@ fn entry_of(line: &str) -> Option<Entry> {
     if input.saturating_add(output).saturating_add(cache_read).saturating_add(cache_write) == 0 {
         return None;
     }
-    let cost = u.get("cost").and_then(|c| c.get("total")).and_then(Value::as_f64).filter(|c| c.is_finite()).unwrap_or(0.0);
+    let cost = match u.cost {
+        Some(RawCostField::Obj { total: Some(c) }) if c.is_finite() => c,
+        _ => 0.0,
+    };
     Some(Entry { key, ts, provider, model, input, output, cache_read, cache_write, cost })
 }
 
 /// The file's usage; `prev` is read on from where it stopped, otherwise from the start.
-fn parse(path: &Path, size: u64, prev: Option<FileUsage>) -> Option<FileUsage> {
+fn parse(path: &Path, mtime: u64, size: u64, prev: Option<FileUsage>) -> Option<FileUsage> {
     let mut rd = BufReader::new(std::fs::File::open(path).ok()?);
     let mut buf = Vec::new();
     let mut out = match prev {
@@ -110,11 +186,15 @@ fn parse(path: &Path, size: u64, prev: Option<FileUsage>) -> Option<FileUsage> {
         }
         out.at += n as u64;
         let line = String::from_utf8_lossy(&buf);
-        // cheap check first: message lines can be megabytes
-        if line.contains(r#""usage""#) && line.contains(r#""role":"assistant""#) {
+        // cheap checks first: message lines can be megabytes
+        if crate::protocol::top_level_str(&line, "type").as_deref() == Some("message")
+            && line.contains(r#""usage""#)
+            && line.contains(r#""role":"assistant""#)
+        {
             out.entries.extend(entry_of(&line));
         }
     }
+    out.mtime = mtime;
     out.size = size;
     Some(out)
 }
@@ -132,20 +212,6 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// "YYYY-MM-DD" of a day number counted from 1970-01-01.
-fn day_name(days: i64) -> String {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
 impl UsageIndex {
     /// `tz` is JS `getTimezoneOffset()`: minutes UTC is ahead of local time.
     pub fn stats(&self, dir: &Path, root: Option<&Path>, tz: i64) -> Value {
@@ -159,15 +225,15 @@ impl UsageIndex {
         let mut alive = HashSet::new();
         for p in files {
             let Ok(meta) = std::fs::metadata(&p) else { continue };
-            let size = meta.len();
-            let hit = self.cache.lock().unwrap().get(&p).cloned();
+            let (mtime, size) = (millis(meta.modified().unwrap_or(UNIX_EPOCH)), meta.len());
+            let hit = lock(&self.cache).get(&p).cloned();
             let usage = match hit {
-                Some(h) if h.size == size => h,
-                // grown: read on; shrunk: from the start
+                Some(h) if h.size == size && h.mtime == mtime => h,
+                // grown: read on; shrunk or overwritten in place: from the start
                 prev => {
-                    let prev = prev.filter(|h| size >= h.size && size >= h.at);
-                    let Some(fresh) = parse(&p, size, prev) else { continue };
-                    self.cache.lock().unwrap().insert(p.clone(), fresh.clone());
+                    let prev = prev.filter(|h| size > h.size && size >= h.at);
+                    let Some(fresh) = parse(&p, mtime, size, prev) else { continue };
+                    lock(&self.cache).insert(p.clone(), fresh.clone());
                     fresh
                 }
             };
@@ -180,7 +246,7 @@ impl UsageIndex {
                 if !seen_keys.insert(e.key.clone()) {
                     continue;
                 }
-                let day = (e.ts - tz * 60_000).div_euclid(DAY_MS);
+                let day = e.ts.saturating_sub(tz.saturating_mul(60_000)).div_euclid(DAY_MS);
                 let r = days.entry(day).or_default().entry((e.provider.clone(), e.model.clone())).or_default();
                 r.requests = r.requests.saturating_add(1);
                 r.input = r.input.saturating_add(e.input);
@@ -192,7 +258,7 @@ impl UsageIndex {
                 }
             }
         }
-        self.cache.lock().unwrap().retain(|k, _| alive.contains(k));
+        lock(&self.cache).retain(|k, _| alive.contains(k));
         let skip = days.len().saturating_sub(MAX_DAYS);
         let days: Vec<_> = days
             .into_iter()
@@ -202,7 +268,7 @@ impl UsageIndex {
                     .into_iter()
                     .map(|((provider, model), r)| json!({ "provider": provider, "model": model, "requests": r.requests, "input": r.input, "output": r.output, "cacheRead": r.cache_read, "cacheWrite": r.cache_write, "cost": r.cost }))
                     .collect();
-                json!({ "day": day_name(d), "rows": rows })
+                json!({ "day": day_ymd(d), "rows": rows })
             })
             .collect();
         json!({ "since": days.first().map(|d| d["day"].clone()), "days": days, "files": counted })
@@ -264,5 +330,18 @@ mod tests {
         // outside --root
         assert_eq!(idx.stats(&dir, Some(Path::new("/nowhere")), 0)["files"], 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn entry_of_tolerates_non_object_cost_and_skips_large_content() {
+        let big = "x".repeat(50_000);
+        let line = format!(
+            r#"{{"type":"message","message":{{"role":"assistant","provider":"anthropic","model":"m","timestamp":1767310200000.0,"content":[{{"type":"text","text":"{big}"}}],"usage":{{"input":10,"output":25.0,"cacheRead":null,"cacheWrite":"bad","cost":0.12}}}}}}"#
+        );
+        let e = entry_of(&line).unwrap();
+        assert_eq!((e.input, e.output, e.cache_read, e.cache_write, e.cost), (10, 25, 0, 0, 0.0));
+        // non-assistant role mentioning usage is ignored
+        let user_line = r#"{"type":"message","message":{"role":"user","provider":"anthropic","timestamp":1,"usage":{"input":10}}}"#;
+        assert!(entry_of(user_line).is_none());
     }
 }

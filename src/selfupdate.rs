@@ -11,8 +11,11 @@ use axum::{extract::State, http::StatusCode, response::{IntoResponse, Response},
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
 };
 use tokio::process::Command;
 
@@ -66,18 +69,29 @@ pub fn sum_for(sums: &str, name: &str) -> Option<String> {
     })
 }
 
+const MAX_META_BYTES: usize = 2 * 1024 * 1024;
+
 async fn curl(url: &str, out: Option<&Path>) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fsSL", "--proto", "=https", "--max-time", "180", "-H", "User-Agent: pi-oven", "-H", "Accept: application/vnd.github+json"]);
-    if let Some(o) = out {
-        cmd.arg("-o").arg(o);
+    let cap = match out {
+        Some(o) => {
+            cmd.arg("-o").arg(o);
+            64 * 1024
+        }
+        None => MAX_META_BYTES,
+    };
+    cmd.arg(url);
+    let res = crate::proc::run_capped(&mut cmd, None, cap, crate::proc::Capture::Head, Duration::from_secs(190))
+        .await
+        .map_err(|e| format!("curl: {e}"))?;
+    if !res.status.success() {
+        return Err(format!("{url}: {}", String::from_utf8_lossy(&res.stderr).trim()));
     }
-    cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    let o = cmd.output().await.map_err(|e| format!("curl: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("{url}: {}", String::from_utf8_lossy(&o.stderr).trim()));
+    if out.is_none() && res.stdout_truncated {
+        return Err(format!("{url}: response too large"));
     }
-    Ok(o.stdout)
+    Ok(res.stdout)
 }
 
 /// A release binary downloaded, checked and unpacked, ready to put in place.
@@ -93,12 +107,59 @@ pub struct Staged {
     pub archive: String,
 }
 
-fn work_dir() -> PathBuf {
+struct ReleaseMeta {
+    tag: String,
+    server_url: String,
+    updated_at: String,
+    notes: String,
+    expected: String,
+}
+
+fn work_root() -> PathBuf {
     crate::config::cache_dir().join("update")
 }
 
-/// Download the newest release's server file for this machine, check it against `SHA256SUMS`, unpack it.
-pub async fn fetch_latest() -> Result<Staged, String> {
+/// Unique staging directory per download so CLI (`pi-oven update`) and a running server never clobber each other.
+fn new_work_dir() -> Result<crate::persist::TempDir, String> {
+    prune_stale_work_dirs(None);
+    let dir = work_root().join(format!("run-{}-{}", std::process::id(), crate::config::random_hex(4)));
+    crate::persist::TempDir::create_private(dir).map_err(|e| e.to_string())
+}
+
+/// Remove abandoned `run-*` staging folders older than 24 hours (skipping `keep`, if any).
+fn prune_stale_work_dirs(keep: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(work_root()) else { return };
+    let cutoff = std::time::Duration::from_secs(24 * 3600);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.is_some_and(|k| k == path) {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("run-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > cutoff);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn remove_staged_dir(bin: &Path) {
+    if let Some(run_dir) = bin.parent().and_then(Path::parent).and_then(Path::parent) {
+        if run_dir.parent() == Some(work_root().as_path()) {
+            let _ = std::fs::remove_dir_all(run_dir);
+        }
+    }
+}
+
+async fn fetch_release_meta() -> Result<ReleaseMeta, String> {
     let suffix = asset_suffix().ok_or_else(|| tr!("이 운영체제용 릴리즈 파일이 없습니다", "there is no release file for this system").to_string())?;
     let rel: serde_json::Value = serde_json::from_slice(&curl(&format!("https://api.github.com/repos/{REPO}/releases/latest"), None).await?)
         .map_err(|e| format!("release: {e}"))?;
@@ -109,49 +170,69 @@ pub async fn fetch_latest() -> Result<Staged, String> {
     let sums = find(&|n| n == "SHA256SUMS").ok_or_else(|| tr!("릴리즈에 SHA256SUMS가 없습니다", "the release has no SHA256SUMS").to_string())?;
     let name = server["name"].as_str().unwrap_or_default().to_owned();
     let url = |a: &serde_json::Value| a["browser_download_url"].as_str().unwrap_or_default().to_owned();
-    if !url(&server).starts_with("https://") || !url(&sums).starts_with("https://") {
+    let (server_url, sums_url) = (url(&server), url(&sums));
+    if !server_url.starts_with("https://") || !sums_url.starts_with("https://") {
         return Err("unexpected download address".into());
     }
-
-    let sums_text = String::from_utf8_lossy(&curl(&url(&sums), None).await?).into_owned();
+    let sums_text = String::from_utf8_lossy(&curl(&sums_url, None).await?).into_owned();
     let expected = sum_for(&sums_text, &name).ok_or_else(|| tr!("SHA256SUMS에 서버 파일의 해시가 없습니다", "SHA256SUMS does not list the server file").to_string())?;
+    let notes: String = rel["body"].as_str().unwrap_or("").chars().take(MAX_NOTES).collect();
+    Ok(ReleaseMeta { tag, server_url, updated_at: server["updated_at"].as_str().unwrap_or("").to_owned(), notes, expected })
+}
 
-    let dir = work_dir();
-    let _ = std::fs::remove_dir_all(&dir);
-    crate::config::create_private_dir(&dir).map_err(|e| e.to_string())?;
-    let archive = dir.join("server.tar.gz");
-    curl(&url(&server), Some(&archive)).await?;
-    let archive2 = archive.clone();
-    let got = tokio::task::spawn_blocking(move || sha256_file(&archive2))
+async fn download_and_stage(meta: ReleaseMeta) -> Result<Staged, String> {
+    let dir = tokio::task::spawn_blocking(new_work_dir)
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    if got != expected {
-        let _ = std::fs::remove_file(&archive);
-        return Err(tr!("내려받은 파일의 해시가 SHA256SUMS와 다릅니다", "the downloaded file does not match SHA256SUMS").to_string());
-    }
-    let out = dir.join("x");
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let st = Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&out).arg("--no-same-owner").status().await.map_err(|e| format!("tar: {e}"))?;
-    if !st.success() {
+        .map_err(|e| e.to_string())??;
+    let archive = dir.path().join("server.tar.gz");
+    curl(&meta.server_url, Some(&archive)).await?;
+    let archive2 = archive.clone();
+    let expected = meta.expected.clone();
+    let out = dir.path().join("x");
+    let out2 = out.clone();
+    let mismatch = crate::lang::spawn_blocking(move || -> Result<(), String> {
+        let got = sha256_file(&archive2).map_err(|e| e.to_string())?;
+        if got != expected {
+            return Err(tr!("내려받은 파일의 해시가 SHA256SUMS와 다릅니다", "the downloaded file does not match SHA256SUMS").to_string());
+        }
+        std::fs::create_dir_all(&out2).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    mismatch?;
+    let mut tar = Command::new("tar");
+    tar.arg("-xzf").arg(&archive).arg("-C").arg(&out).arg("--no-same-owner");
+    let res = crate::proc::run_capped(&mut tar, None, 64 * 1024, crate::proc::Capture::Head, Duration::from_secs(60))
+        .await
+        .map_err(|e| format!("tar: {e}"))?;
+    if !res.status.success() {
         return Err("tar failed".into());
     }
     let bin = out.join("pi-oven-server").join("pi-oven");
-    let meta = std::fs::symlink_metadata(&bin).map_err(|_| tr!("압축 안에 pi-oven이 없습니다", "pi-oven is not in the archive").to_string())?;
-    if !meta.is_file() {
-        return Err("pi-oven in the archive is not a file".into());
-    }
     let bin2 = bin.clone();
-    let hash = tokio::task::spawn_blocking(move || sha256_file(&bin2))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let notes: String = rel["body"].as_str().unwrap_or("").chars().take(MAX_NOTES).collect();
-    Ok(Staged { tag, hash, updated_at: server["updated_at"].as_str().unwrap_or("").to_owned(), bin, notes, archive: expected })
+    let hash = crate::lang::spawn_blocking(move || -> Result<String, String> {
+        let meta_fs = std::fs::symlink_metadata(&bin2)
+            .map_err(|_| tr!("압축 안에 pi-oven이 없습니다", "pi-oven is not in the archive").to_string())?;
+        if !meta_fs.is_file() {
+            return Err("pi-oven in the archive is not a file".into());
+        }
+        sha256_file(&bin2).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    // Keep staging dir on disk while Staged lives; caller cleans it up on replacement, CLI exit, or apply.
+    std::mem::forget(dir);
+    Ok(Staged { tag: meta.tag, hash, updated_at: meta.updated_at, bin, notes: meta.notes, archive: meta.expected })
+}
+
+/// Download the newest release's server file for this machine, check it against `SHA256SUMS`, unpack it.
+pub(crate) async fn fetch_latest() -> Result<Staged, String> {
+    download_and_stage(fetch_release_meta().await?).await
 }
 
 /// Put `new` where the running binary is: a temporary file next to it, the old file's mode, then rename.
-pub fn replace_exe(new: &Path) -> Result<PathBuf, String> {
+pub(crate) fn replace_exe(new: &Path) -> Result<PathBuf, String> {
+    let ko = crate::lang::ko();
     let (exe, _) = exe().ok_or("cannot tell where pi-oven runs from")?;
     let dir = exe.parent().ok_or("no folder")?;
     let tmp = dir.join(format!(".pi-oven.update-{}-{}", std::process::id(), crate::config::random_hex(6)));
@@ -168,7 +249,9 @@ pub fn replace_exe(new: &Path) -> Result<PathBuf, String> {
     if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
         return Err(match e.kind() {
-            std::io::ErrorKind::PermissionDenied => tr!(format!("{}에 쓸 권한이 없습니다", dir.display()), format!("no permission to write to {}", dir.display())),
+            std::io::ErrorKind::PermissionDenied => {
+                if ko { format!("{}에 쓸 권한이 없습니다", dir.display()) } else { format!("no permission to write to {}", dir.display()) }
+            }
             _ => e.to_string(),
         });
     }
@@ -187,9 +270,11 @@ pub struct SelfUpdate {
     busy: Arc<tokio::sync::Mutex<()>>,
     staged: Mutex<Option<Staged>>,
     /// The background check (on unless turned off in Settings → About).
-    auto: std::sync::atomic::AtomicBool,
+    auto: crate::persist::BoolSetting,
     /// What the last check found, kept in a file so a restart need not download again.
     known: Mutex<Option<Known>>,
+    #[cfg(any(unix, test))]
+    reexec: AtomicBool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -205,32 +290,66 @@ pub struct Known {
 impl Default for SelfUpdate {
     fn default() -> Self {
         let dir = crate::config::cache_dir();
-        let auto = std::fs::read_to_string(dir.join("update-check")).map(|v| v.trim() != "off").unwrap_or(true);
         let known = std::fs::read(dir.join("update-known.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Known>(&b).ok())
             .filter(|k| k.binary.len() == 64 && k.binary.bytes().all(|b| b.is_ascii_hexdigit()));
-        Self { busy: Default::default(), staged: Default::default(), auto: auto.into(), known: Mutex::new(known) }
+        Self {
+            busy: Default::default(),
+            staged: Default::default(),
+            auto: crate::persist::BoolSetting::load_cache("update-check", true),
+            known: Mutex::new(known),
+            #[cfg(any(unix, test))]
+            reexec: AtomicBool::new(false),
+        }
     }
 }
 
 impl SelfUpdate {
-    fn remember(&self, s: &Staged) {
-        let k = Known { tag: s.tag.clone(), archive: s.archive.clone(), binary: s.hash.clone(), checked_at: crate::runtime::now_ms() };
-        let path = crate::config::cache_dir().join("update-known.json");
-        if let Ok(bytes) = serde_json::to_vec(&k) {
-            let _ = crate::config::atomic_write(&path, &bytes, false);
+    #[cfg(any(unix, test))]
+    pub fn request_reexec(&self) {
+        self.reexec.store(true, Ordering::Release);
+    }
+
+    #[cfg(any(unix, test))]
+    pub fn reexec_requested(&self) -> bool {
+        self.reexec.load(Ordering::Acquire)
+    }
+
+    fn set_staged(&self, next: Staged) {
+        let old = crate::util::lock(&self.staged).replace(next);
+        if let Some(old) = old {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || remove_staged_dir(&old.bin));
+            } else {
+                remove_staged_dir(&old.bin);
+            }
         }
-        *self.known.lock().unwrap() = Some(k);
+    }
+
+    fn remember(&self, s: &Staged) {
+        let k = Known { tag: s.tag.clone(), archive: s.archive.clone(), binary: s.hash.clone(), checked_at: crate::util::now_ms() };
+        *crate::util::lock(&self.known) = Some(k.clone());
+        let path = crate::config::cache_dir().join("update-known.json");
+        let write = move || {
+            if let Ok(bytes) = serde_json::to_vec(&k) {
+                let _ = crate::config::atomic_write(&path, &bytes, false);
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(write);
+        } else {
+            write();
+        }
         crate::events::changed("updates");
     }
 
     /// Whether the newest known release differs from the running binary.
     pub fn status(&self) -> serde_json::Value {
-        let k = self.known.lock().unwrap().clone();
+        let k = crate::util::lock(&self.known).clone();
         let current = exe().map(|(_, h)| h.clone());
         serde_json::json!({
-            "auto": self.auto.load(std::sync::atomic::Ordering::Relaxed),
+            "auto": self.auto.get(),
             "available": match (&k, &current) { (Some(k), Some(c)) => k.binary != *c, _ => false },
             "tag": k.as_ref().map(|k| k.tag.clone()),
             "latest": k.as_ref().and_then(|k| k.binary.get(..12).map(str::to_owned)),
@@ -239,44 +358,42 @@ impl SelfUpdate {
         })
     }
 
-    /// The light check: only SHA256SUMS, unless the archive changed since last time (then a full, checked download).
+    /// The light check: only SHA256SUMS, unless the archive changed since last time (then download using the already-fetched metadata).
     async fn light_check(&self) -> Result<(), String> {
         let Ok(_one) = self.busy.try_lock() else { return Ok(()) };
-        let suffix = asset_suffix().ok_or("no release file for this system")?;
-        let rel: serde_json::Value = serde_json::from_slice(&curl(&format!("https://api.github.com/repos/{REPO}/releases/latest"), None).await?).map_err(|e| e.to_string())?;
-        let assets = rel["assets"].as_array().cloned().unwrap_or_default();
-        let name_of = |pred: &dyn Fn(&str) -> bool| assets.iter().find(|a| a["name"].as_str().is_some_and(pred)).cloned();
-        let server = name_of(&|n| n.starts_with("server-pi-oven-") && n.ends_with(suffix)).ok_or("no server file")?;
-        let sums = name_of(&|n| n == "SHA256SUMS").ok_or("no SHA256SUMS")?;
-        let sums_url = sums["browser_download_url"].as_str().unwrap_or_default();
-        if !sums_url.starts_with("https://") {
-            return Err("unexpected download address".into());
-        }
-        let text = String::from_utf8_lossy(&curl(sums_url, None).await?).into_owned();
-        let archive = sum_for(&text, server["name"].as_str().unwrap_or_default()).ok_or("SHA256SUMS does not list the server file")?;
-        let same = self.known.lock().unwrap().as_ref().is_some_and(|k| k.archive == archive);
+        let meta = fetch_release_meta().await?;
+        let same = crate::util::lock(&self.known).as_ref().is_some_and(|k| k.archive == meta.expected);
         if same {
-            if let Some(k) = self.known.lock().unwrap().as_mut() {
-                k.checked_at = crate::runtime::now_ms();
+            if let Some(k) = crate::util::lock(&self.known).as_mut() {
+                k.checked_at = crate::util::now_ms();
             }
             return Ok(());
         }
-        let s = fetch_latest().await?;
+        let s = download_and_stage(meta).await?;
         self.remember(&s);
-        *self.staged.lock().unwrap() = Some(s);
+        self.set_staged(s);
         Ok(())
     }
 
     /// Runs for the life of the server: shortly after start, then every 6 hours.
-    pub async fn watch(self: Arc<Self>) {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    pub async fn watch(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            _ = shutdown.changed() => return,
+        }
         loop {
-            if self.auto.load(std::sync::atomic::Ordering::Relaxed) {
+            if *shutdown.borrow() {
+                return;
+            }
+            if self.auto.get() {
                 if let Err(e) = self.light_check().await {
                     tracing::debug!("update check: {e}");
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)) => {}
+                _ = shutdown.changed() => return,
+            }
         }
     }
 }
@@ -290,13 +407,12 @@ pub struct SetAuto {
     enabled: bool,
 }
 
-pub async fn set_auto(State(app): State<Arc<AppState>>, Json(req): Json<SetAuto>) -> Json<serde_json::Value> {
-    app.self_update.auto.store(req.enabled, std::sync::atomic::Ordering::Relaxed);
-    let dir = crate::config::cache_dir();
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::write(dir.join("update-check"), if req.enabled { "on" } else { "off" });
+pub async fn set_auto(State(app): State<Arc<AppState>>, Json(req): Json<SetAuto>) -> Response {
+    let u = app.self_update.clone();
+    match tokio::task::spawn_blocking(move || u.auto.set(req.enabled)).await {
+        Ok(Ok(())) => Json(app.self_update.status()).into_response(),
+        _ => fail(StatusCode::INTERNAL_SERVER_ERROR, "could not save the setting"),
     }
-    Json(app.self_update.status())
 }
 
 fn view(s: &Staged) -> serde_json::Value {
@@ -319,7 +435,7 @@ pub async fn check(State(app): State<Arc<AppState>>) -> Response {
         Ok(s) => {
             let v = view(&s);
             u.remember(&s);
-            *u.staged.lock().unwrap() = Some(s);
+            u.set_staged(s);
             Json(v).into_response()
         }
         Err(e) => fail(StatusCode::BAD_GATEWAY, e),
@@ -330,20 +446,35 @@ pub async fn check(State(app): State<Arc<AppState>>) -> Response {
 pub async fn apply(State(app): State<Arc<AppState>>) -> Response {
     let u = app.self_update.clone();
     let Ok(one) = u.busy.clone().try_lock_owned() else { return fail(StatusCode::CONFLICT, tr!("이미 확인하거나 업데이트하는 중입니다", "already checking or updating")) };
-    let staged = u.staged.lock().unwrap().clone().filter(|s| std::fs::symlink_metadata(&s.bin).is_ok_and(|m| m.is_file()));
+    let candidate = crate::util::lock(&u.staged).clone();
+    let staged = match candidate {
+        Some(s) => {
+            let bin = s.bin.clone();
+            let exists = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&bin).is_ok_and(|m| m.is_file()))
+                .await
+                .unwrap_or(false);
+            exists.then_some(s)
+        }
+        None => None,
+    };
     let s = match staged {
         Some(s) => s,
         None => match fetch_latest().await {
-            Ok(s) => s,
+            Ok(s) => {
+                u.remember(&s);
+                u.set_staged(s.clone());
+                s
+            }
             Err(e) => return fail(StatusCode::BAD_GATEWAY, e),
         },
     };
     if exe().is_some_and(|(_, h)| *h == s.hash) {
+        u.remember(&s);
         return fail(StatusCode::CONFLICT, tr!("이미 최신입니다", "already up to date"));
     }
     let bin = s.bin.clone();
     let expected_hash = s.hash.clone();
-    match tokio::task::spawn_blocking(move || {
+    match crate::lang::spawn_blocking(move || {
         let meta = std::fs::symlink_metadata(&bin).map_err(|e| e.to_string())?;
         if !meta.is_file() {
             return Err("staged binary is not a regular file".to_owned());
@@ -356,23 +487,30 @@ pub async fn apply(State(app): State<Arc<AppState>>) -> Response {
     })
     .await
     {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => {
+            u.remember(&s);
+            if let Some(done) = crate::util::lock(&u.staged).take() {
+                tokio::task::spawn_blocking(move || remove_staged_dir(&done.bin));
+            }
+        }
         Ok(Err(e)) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
     tracing::info!(tag = %s.tag, hash = %&s.hash[..12], "pi-oven updated; restarting");
-    let runtimes = app.runtimes.clone();
-    tokio::spawn(async move {
-        let _one = one;
-        // let the answer reach the page first
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        runtimes.close_all().await;
-        #[cfg(unix)]
-        {
-            let e = reexec();
-            tracing::error!("could not restart: {e}; the new version runs after a manual restart");
-        }
-    });
+    #[cfg(unix)]
+    {
+        let u2 = u.clone();
+        let shutdown_tx = app.shutdown_tx.clone();
+        tokio::spawn(async move {
+            let _one = one;
+            // Let the HTTP response reach the page first, then ask `main()` to drain, close all runtimes, and re-exec.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            u2.request_reexec();
+            let _ = shutdown_tx.send(true);
+        });
+    }
+    #[cfg(not(unix))]
+    drop(one);
     Json(serde_json::json!({ "restarting": cfg!(unix), "latest": &s.hash[..12] })).into_response()
 }
 
@@ -388,6 +526,13 @@ pub async fn cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            remove_staged_dir(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(s.bin.clone());
     let current = exe().map(|(_, h)| h.clone()).unwrap_or_default();
     println!("{}  {} {}", s.tag, tr!("지금", "current"), current.get(..12).unwrap_or("?"));
     println!("{}  {} {}", s.tag, tr!("최신", "latest "), &s.hash[..12]);
@@ -437,5 +582,13 @@ mod tests {
         std::fs::write(&p, "abc").unwrap();
         assert_eq!(sha256_file(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn reexec_flag_tracks_restart_request() {
+        let u = SelfUpdate::default();
+        assert!(!u.reexec_requested());
+        u.request_reexec();
+        assert!(u.reexec_requested());
     }
 }

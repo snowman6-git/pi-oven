@@ -8,7 +8,10 @@ license = "Apache-2.0"
 [dependencies]
 tower-http = { version = "0.6", features = ["cors"] }
 anyhow = "1.0.104"
-axum = { version = "0.8.9", features = ["ws", "macros"] }
+axum = { version = "0.8.9", features = ["ws", "macros", "http2"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3.34"
 mime_guess = "2.0.5"
@@ -21,6 +24,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 sha2 = "0.10"
 notify = { version = "8", default-features = false }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

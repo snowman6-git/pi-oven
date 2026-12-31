@@ -1,14 +1,16 @@
 //! Lists pi's on-disk sessions (`<dir>/<encoded-cwd>/*.jsonl`) without starting pi.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
+
+use crate::util::{lock, millis, strip_skill};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,19 +30,60 @@ pub struct SessionIndex {
     cache: Mutex<HashMap<PathBuf, (u64, u64, u64, SessionSummary)>>,
 }
 
-fn millis(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+#[derive(Deserialize)]
+struct SessionInfoLine {
+    name: Option<String>,
 }
 
-fn first_text(content: &Value) -> Option<String> {
+#[derive(Deserialize)]
+struct RoleOnlyLine {
+    message: RoleOnly,
+}
+
+#[derive(Deserialize)]
+struct RoleOnly {
+    role: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UserPreviewLine {
+    message: UserPreviewMsg,
+}
+
+#[derive(Deserialize)]
+struct UserPreviewMsg {
+    role: Option<String>,
+    content: Option<UserContent>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UserContent {
+    Text(String),
+    Parts(Vec<UserPart>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct UserPart {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    text: Option<String>,
+}
+
+fn first_text(content: &UserContent) -> Option<String> {
     let text = match content {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
+        UserContent::Text(s) => s.as_str(),
+        UserContent::Parts(parts) => parts
             .iter()
-            .find_map(|p| (p.get("type")?.as_str()? == "text").then(|| p.get("text")?.as_str().map(str::to_owned))?)?,
-        _ => return None,
+            .find_map(|p| (p.kind.as_deref() == Some("text")).then_some(p.text.as_deref())?)?,
+        UserContent::Other(_) => return None,
     };
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = strip_skill(text);
+    if clean.trim().is_empty() || clean.trim_start().starts_with("<skill") {
+        return None;
+    }
+    let flat: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(flat.chars().take(160).collect())
 }
 
@@ -77,31 +120,30 @@ fn parse(path: &Path, modified: u64, prev: Option<(u64, SessionSummary)>) -> Opt
             break;
         }
         at += n as u64;
-        // Cheap substring checks first: message lines can be megabytes.
+        // Dispatch on the top-level `"type"` key first so megabyte assistant/toolResult lines are skipped in O(1)
+        // without scanning the full line or allocating a `serde_json::Value` DOM.
         let line = String::from_utf8_lossy(&buf);
-        if line.starts_with(r#"{"type":"session_info""#) || line.contains(r#""type":"session_info""#) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if v.get("type").and_then(Value::as_str) == Some("session_info") {
-                    name = v.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        match crate::protocol::top_level_str(&line, "type").as_deref() {
+            Some("session_info") => {
+                if let Ok(info) = serde_json::from_str::<SessionInfoLine>(&line) {
+                    name = info.name.filter(|s| !s.is_empty());
                 }
             }
-        }
-        if line.contains(r#""role":"user""#) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if v.get("type").and_then(Value::as_str) == Some("message")
-                    && v.get("message").and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
-                {
-                    turns += 1;
-                    if preview.is_none() {
-                        // Skill/context injections are not what the person typed.
-                        preview = v
-                            .get("message")
-                            .and_then(|m| m.get("content"))
-                            .and_then(first_text)
-                            .filter(|t| !t.starts_with("<skill"));
+            Some("message") if line.contains(r#""role":"user""#) => {
+                if preview.is_some() {
+                    if let Ok(m) = serde_json::from_str::<RoleOnlyLine>(&line) {
+                        if m.message.role.as_deref() == Some("user") {
+                            turns += 1;
+                        }
+                    }
+                } else if let Ok(m) = serde_json::from_str::<UserPreviewLine>(&line) {
+                    if m.message.role.as_deref() == Some("user") {
+                        turns += 1;
+                        preview = m.message.content.as_ref().and_then(first_text);
                     }
                 }
             }
+            _ => {}
         }
     }
     Some((at, SessionSummary { path: path.to_string_lossy().into_owned(), id, cwd, name, preview, modified, turns }))
@@ -119,24 +161,27 @@ impl SessionIndex {
                 if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                     continue;
                 }
-                let Ok(meta) = f.metadata() else { continue };
+                let Ok(meta) = std::fs::metadata(&p) else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
                 let (mtime, size) = (millis(meta.modified().unwrap_or(UNIX_EPOCH)), meta.len());
                 seen.insert(p.clone());
 
-                let hit = self.cache.lock().unwrap().get(&p).cloned();
+                let hit = lock(&self.cache).get(&p).cloned();
                 if let Some((_, _, _, summary)) = hit.as_ref().filter(|(m, s, _, _)| *m == mtime && *s == size) {
                     out.push(summary.clone());
                     continue;
                 }
-                // grown: read on from the last whole line (pi only appends); shrunk: from the start
-                let prev = hit.filter(|(_, s, at, _)| size >= *s && size >= *at).map(|(_, _, at, s)| (at, s));
+                // grown: read on from the last whole line (pi only appends); shrunk or same-size overwrite: from the start
+                let prev = hit.filter(|(_, s, at, _)| size > *s && size >= *at).map(|(_, _, at, s)| (at, s));
                 if let Some((at, summary)) = parse(&p, mtime, prev) {
-                    self.cache.lock().unwrap().insert(p, (mtime, size, at, summary.clone()));
+                    lock(&self.cache).insert(p, (mtime, size, at, summary.clone()));
                     out.push(summary);
                 }
             }
         }
-        self.cache.lock().unwrap().retain(|k, _| seen.contains(k));
+        lock(&self.cache).retain(|k, _| seen.contains(k));
         out.sort_by_key(|s| std::cmp::Reverse(s.modified));
         out
     }
@@ -167,6 +212,31 @@ mod tests {
         let (_, s) = parse(&p, 3, None).unwrap();
         assert_eq!(s.name.as_deref(), Some("keep-me"));
         assert_eq!(s.turns, 3);
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn preview_strips_leading_skill_block_and_keeps_prompt() {
+        assert_eq!(first_text(&UserContent::Text("<skill name=\"qa\">instructions</skill>\n\nfix the bug".into())).as_deref(), Some("fix the bug"));
+        assert_eq!(first_text(&UserContent::Text("<skill name=\"qa\">only skill</skill>".into())), None);
+    }
+
+    #[test]
+    fn handles_multipart_user_content_and_ignores_fake_user_role_in_assistant() {
+        let dir = std::env::temp_dir().join(format!("oven-sess-mp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.jsonl");
+        let lines = [
+            r#"{"type":"session","id":"mp","cwd":"/"}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":"mentioning \"role\":\"user\" in code"}}"#,
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"image","data":"AAAA"},{"type":"text","text":"describe this"}]}}"#,
+            r#"{"type":"message","message":{"role":"user","content":null}}"#,
+        ];
+        std::fs::write(&p, format!("{}\n", lines.join("\n"))).unwrap();
+        let (_, s) = parse(&p, 1, None).unwrap();
+        assert_eq!(s.turns, 2);
+        assert_eq!(s.preview.as_deref(), Some("describe this"));
         std::fs::remove_file(&p).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }

@@ -14,34 +14,9 @@ const USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// The ChatGPT account id inside the access token (a JWT): `https://api.openai.com/auth` → `chatgpt_account_id`.
 pub fn account_id(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
-    let bytes = b64url(payload)?;
+    let bytes = crate::util::b64url(payload)?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     v["https://api.openai.com/auth"]["chatgpt_account_id"].as_str().map(str::to_owned)
-}
-
-fn b64url(s: &str) -> Option<Vec<u8>> {
-    let val = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for &c in s.as_bytes().iter().filter(|&&c| c != b'=') {
-        acc = (acc << 6) | val(c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
 }
 
 /// The answer → an entry for the limits store.
@@ -79,8 +54,7 @@ pub async fn ask(pi_bin: &str, now: u64) -> Asked {
 
 /// The same question with a token in hand (another saved account's, see `accounts.rs`).
 pub async fn ask_with(token: &str, now: u64) -> Asked {
-    let token = token.to_owned();
-    let Some(account) = account_id(&token) else { return Asked::Failed("no account id in the token".into()) };
+    let Some(account) = account_id(token) else { return Asked::Failed("no account id in the token".into()) };
     if account.contains(['\r', '\n']) {
         return Asked::Failed("unexpected account id".into());
     }
@@ -89,7 +63,7 @@ pub async fn ask_with(token: &str, now: u64) -> Asked {
         Ok((200, body, _)) => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| entry_from(&v, now)) {
             Some(mut e) => {
                 if e.resets.unwrap_or(0) > 0 {
-                    e.reset_kinds = credit_kinds(&token, &account).await;
+                    e.reset_kinds = credit_kinds(token, &account).await;
                 }
                 Asked::Got(e)
             }

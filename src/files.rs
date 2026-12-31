@@ -8,8 +8,8 @@
 
 use std::{
     fs,
-    io::Write,
-    path::{Component, Path, PathBuf},
+    io::Read,
+    path::{Path, PathBuf},
     sync::Arc,
     time::UNIX_EPOCH,
 };
@@ -25,25 +25,29 @@ use serde_json::json;
 
 use crate::{
     api::fail,
-    git::{runtime_cwd, safe_rel_path},
+    git::runtime_cwd,
+    scope::safe_rel_path,
     AppState,
 };
 
 const MAX_READ: u64 = 2_000_000;
 pub const MAX_WRITE: usize = 5_000_000;
 const MAX_LIST: usize = 2000;
+const MAX_SCAN: usize = 20_000;
 const MAX_STAT: usize = 100;
 
 type Fail = (StatusCode, &'static str);
 
-fn protected(rel: &str) -> bool {
-    Path::new(rel).components().any(|c| matches!(c, Component::Normal(n) if n == ".git"))
+fn protected(rel: &Path) -> bool {
+    crate::util::has_git_component(rel)
 }
 
 /// The folder itself, resolved once so every comparison below is between canonical paths.
 async fn root_of(app: &AppState, id: &str) -> Result<PathBuf, Fail> {
     let cwd = runtime_cwd(app, id).await?;
-    cwd.canonicalize().map_err(|_| (StatusCode::NOT_FOUND, "the folder is gone"))
+    tokio::task::spawn_blocking(move || cwd.canonicalize().map_err(|_| (StatusCode::NOT_FOUND, "the folder is gone")))
+        .await
+        .unwrap_or(Err((StatusCode::INTERNAL_SERVER_ERROR, "worker failed")))
 }
 
 fn rel_ok(rel: &str, allow_root: bool) -> Result<(), Fail> {
@@ -53,7 +57,7 @@ fn rel_ok(rel: &str, allow_root: bool) -> Result<(), Fail> {
     if !safe_rel_path(rel) {
         return Err((StatusCode::BAD_REQUEST, "bad path"));
     }
-    if protected(rel) {
+    if protected(Path::new(rel)) {
         return Err((StatusCode::FORBIDDEN, "protected"));
     }
     Ok(())
@@ -62,12 +66,26 @@ fn rel_ok(rel: &str, allow_root: bool) -> Result<(), Fail> {
 /// An existing file or folder, links followed, and it must still be inside the folder.
 fn existing(root: &Path, rel: &str, allow_root: bool) -> Result<PathBuf, Fail> {
     rel_ok(rel, allow_root)?;
-    let p = root.join(rel).canonicalize().map_err(|_| (StatusCode::NOT_FOUND, "not found"))?;
+    let full = root.join(rel);
+    let p = match full.canonicalize() {
+        Ok(p) => p,
+        Err(e) => {
+            // Distinguish a truly missing path from a dangling symlink / EACCES / ELOOP so `write()` never overwrites a link.
+            if fs::symlink_metadata(&full).is_ok() {
+                return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    (StatusCode::FORBIDDEN, "permission denied")
+                } else {
+                    (StatusCode::FORBIDDEN, "outside the folder")
+                });
+            }
+            return Err((StatusCode::NOT_FOUND, "not found"));
+        }
+    };
     if !p.starts_with(root) {
         return Err((StatusCode::FORBIDDEN, "outside the folder"));
     }
     // a link may lead into .git under another name: the resolved path is checked too
-    if p.strip_prefix(root).is_ok_and(|r| protected(&r.to_string_lossy())) {
+    if p.strip_prefix(root).is_ok_and(protected) {
         return Err((StatusCode::FORBIDDEN, "protected"));
     }
     Ok(p)
@@ -83,7 +101,7 @@ fn entry(root: &Path, rel: &str) -> Result<PathBuf, Fail> {
     if !parent.starts_with(root) {
         return Err((StatusCode::FORBIDDEN, "outside the folder"));
     }
-    if parent.strip_prefix(root).is_ok_and(|r| protected(&r.to_string_lossy())) {
+    if parent.strip_prefix(root).is_ok_and(protected) {
         return Err((StatusCode::FORBIDDEN, "protected"));
     }
     Ok(parent.join(name))
@@ -95,7 +113,17 @@ fn rev(m: &fs::Metadata) -> String {
 }
 
 fn millis(m: &fs::Metadata) -> u64 {
-    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+    m.modified().ok().map_or(0, crate::util::millis)
+}
+
+fn read_capped(p: &Path, max: u64) -> Result<Vec<u8>, Fail> {
+    let f = fs::File::open(p).map_err(io_fail)?;
+    let mut buf = Vec::new();
+    f.take(max + 1).read_to_end(&mut buf).map_err(io_fail)?;
+    if buf.len() as u64 > max {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "too large"));
+    }
+    Ok(buf)
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, Fail> + Send + 'static) -> Result<T, Fail> {
@@ -146,17 +174,17 @@ pub async fn list(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String>
         for e in fs::read_dir(&dir).map_err(io_fail)? {
             let Ok(e) = e else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
-            if name == ".git" {
+            if crate::util::is_git_name(&e.file_name()) {
                 continue;
             }
-            if items.len() >= MAX_LIST {
+            if items.len() >= MAX_SCAN {
                 truncated = true;
                 break;
             }
             let link = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
             let (meta, blocked) = if link {
                 match e.path().canonicalize() {
-                    Ok(t) if t.starts_with(&root) && !t.strip_prefix(&root).is_ok_and(|r| protected(&r.to_string_lossy())) => (fs::metadata(&t).ok(), false),
+                    Ok(t) if t.starts_with(&root) && !t.strip_prefix(&root).is_ok_and(protected) => (fs::metadata(&t).ok(), false),
                     _ => (None, true),
                 }
             } else {
@@ -170,6 +198,10 @@ pub async fn list(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String>
             items.push(Item { name, kind, size, mtime, link, blocked });
         }
         items.sort_by(|a, b| (a.kind != "dir").cmp(&(b.kind != "dir")).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
+        if items.len() > MAX_LIST {
+            items.truncate(MAX_LIST);
+            truncated = true;
+        }
         Ok(json!({ "path": rel, "entries": items, "truncated": truncated }))
     })
     .await;
@@ -195,7 +227,7 @@ pub async fn read(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String>
         if meta.len() > MAX_READ {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "too large"));
         }
-        let bytes = fs::read(&p).map_err(io_fail)?;
+        let bytes = read_capped(&p, MAX_READ)?;
         if bytes[..bytes.len().min(8000)].contains(&0) {
             return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "binary"));
         }
@@ -207,7 +239,7 @@ pub async fn read(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String>
         let crlf = text.matches("\r\n").count();
         let lf = text.matches('\n').count() - crlf;
         let eol = if crlf > lf { "crlf" } else { "lf" };
-        if eol == "crlf" {
+        if crlf > 0 {
             text = text.replace("\r\n", "\n");
         }
         Ok(json!({ "path": q.path, "content": text, "rev": rev(&meta), "mtime": millis(&meta), "size": meta.len(), "eol": eol, "bom": bom }))
@@ -255,7 +287,7 @@ pub async fn raw(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String>,
         if meta.len() > MAX_IMAGE {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "too large"));
         }
-        fs::read(&p).map_err(io_fail)
+        read_capped(&p, MAX_IMAGE)
     })
     .await;
     match res {
@@ -321,26 +353,16 @@ pub async fn write(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<String
             (None, Some(_)) if !req.overwrite => return Ok(Outcome::Gone),
             _ => {}
         }
-        let mut data = if req.eol.as_deref() == Some("crlf") { req.content.replace('\n', "\r\n") } else { req.content.clone() };
+        let mut data = if req.eol.as_deref() == Some("crlf") {
+            req.content.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            req.content.clone()
+        };
         if req.bom {
             data.insert(0, '\u{feff}');
         }
-        let dir = target.parent().ok_or((StatusCode::BAD_REQUEST, "bad path"))?;
-        let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let tmp = dir.join(format!(".oven-{}-{stamp}.tmp", std::process::id()));
-        let put = (|| -> std::io::Result<()> {
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            f.write_all(data.as_bytes())?;
-            f.sync_all()?;
-            if let Some(m) = &current {
-                fs::set_permissions(&tmp, m.permissions())?;
-            }
-            fs::rename(&tmp, &target)
-        })();
-        if let Err(e) = put {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_fail(e));
-        }
+        let mode = current.as_ref().map(|m| m.permissions());
+        crate::config::atomic_write_with_mode(&target, data.as_bytes(), mode, false).map_err(io_fail)?;
         let m = fs::metadata(&target).map_err(io_fail)?;
         Ok(Outcome::Done(rev(&m), millis(&m), m.len()))
     })
@@ -398,7 +420,9 @@ pub async fn rename(State(app): State<Arc<AppState>>, UrlPath(id): UrlPath<Strin
         if fs::symlink_metadata(&from).is_err() {
             return Err((StatusCode::NOT_FOUND, "not found"));
         }
-        if fs::symlink_metadata(&to).is_ok() {
+        // Allow case-only renames on case-insensitive filesystems (where `from` and `to` resolve to the same entry).
+        let same_case_target = from != to && from.canonicalize().ok().is_some_and(|a| to.canonicalize().ok().as_ref() == Some(&a));
+        if !same_case_target && fs::symlink_metadata(&to).is_ok() {
             return Err((StatusCode::CONFLICT, "already exists"));
         }
         fs::rename(&from, &to).map_err(io_fail)

@@ -179,6 +179,7 @@ impl Config {
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -187,9 +188,9 @@ impl Config {
     pub fn resolved_sessions_dir(&self) -> PathBuf {
         self.sessions_dir
             .clone()
-            .or_else(|| std::env::var_os("PI_CODING_AGENT_SESSION_DIR").map(PathBuf::from))
+            .or_else(|| std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
             // where pi puts them when its whole folder is moved
-            .or_else(|| std::env::var_os("PI_CODING_AGENT_DIR").map(|d| PathBuf::from(d).join("sessions")))
+            .or_else(|| std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("sessions")))
             .unwrap_or_else(|| home_dir().join(".pi/agent/sessions"))
     }
 }
@@ -217,21 +218,29 @@ pub fn install_limits_extension() -> Option<PathBuf> {
 
 /// pi-oven's own cache folder (`$XDG_CACHE_HOME/pi-oven`, else `~/.cache/pi-oven`).
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".cache")).join("pi-oven")
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"))
+        .join("pi-oven")
 }
 
 /// Writes a bundled pi extension next to the user's cache so `pi --extension` can load it.
 fn install(name: &str, body: &str) -> Option<PathBuf> {
-    let dir = cache_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(name);
-    std::fs::write(&path, body).ok()?;
+    let path = cache_dir().join(name);
+    if let Err(e) = atomic_write(&path, body.as_bytes(), false) {
+        tracing::warn!("could not install bundled extension {name}: {e}");
+        return None;
+    }
     Some(path)
 }
 
 /// pi's agent config folder (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent`).
 pub fn agent_dir() -> PathBuf {
-    std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".pi/agent"))
+    std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".pi/agent"))
 }
 
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -240,6 +249,21 @@ static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// When `private` is true, the temp file is created with mode 0600 from the start (no world-readable window).
 pub fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     atomic_write_with_mode(path, bytes, None, private)
+}
+
+/// Save a `.bak` copy of `path` (if it exists) and then atomically replace `path`.
+pub fn atomic_write_with_backup(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: Option<std::fs::Permissions>,
+    private: bool,
+) -> std::io::Result<()> {
+    if let Ok(prev) = std::fs::read(path) {
+        let mut bak = path.as_os_str().to_os_string();
+        bak.push(".bak");
+        let _ = atomic_write_with_mode(std::path::Path::new(&bak), &prev, mode.clone(), private);
+    }
+    atomic_write_with_mode(path, bytes, mode, private)
 }
 
 /// Like `atomic_write`, optionally preserving an explicit `mode` (when `None`, uses `0o600` if `private`).
@@ -253,7 +277,7 @@ pub fn atomic_write_with_mode(
     let dir = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent folder"))?;
     std::fs::create_dir_all(dir)?;
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".oven-{}-{seq}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".oven-{}-{seq}-{}.tmp", std::process::id(), random_hex(4)));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -276,6 +300,7 @@ pub fn atomic_write_with_mode(
         }
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, path)
     })();
     if res.is_err() {
@@ -298,16 +323,26 @@ pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// Run `f` holding pi's own lock on `real` (proper-lockfile: a `<file>.lock` folder; one older than 10 s is stale).
-/// Blocking: call from `spawn_blocking` when inside an async context.
-pub fn with_lockfile<T>(real: &std::path::Path, label: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+/// Run `f` holding pi's own lock on `real` (proper-lockfile: a `<file>.lock` folder; stale after 60 s so a slow
+/// `pi auth` refresh never has its lock stolen mid-flight). Blocking: call from `spawn_blocking` inside async code.
+pub fn with_lockfile<T, E>(
+    real: &std::path::Path,
+    label: &str,
+    map_lock: impl Fn(String) -> E,
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     struct Guard(PathBuf);
     impl Drop for Guard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir(&self.0);
         }
     }
-    let lock = PathBuf::from(format!("{}.lock", real.display()));
+    if let Some(parent) = real.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| map_lock(e.to_string()))?;
+    }
+    let mut lock_os = real.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock = PathBuf::from(lock_os);
     let mut guard = None;
     for _ in 0..80 {
         match std::fs::create_dir(&lock) {
@@ -316,28 +351,46 @@ pub fn with_lockfile<T>(real: &std::path::Path, label: &str, f: impl FnOnce() ->
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = lock.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 10);
-                if stale {
-                    let _ = std::fs::remove_dir(&lock);
+                let stale = lock.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 60);
+                if stale && std::fs::remove_dir(&lock).is_ok() {
                     continue;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(map_lock(e.to_string())),
         }
     }
     let Some(_guard) = guard else {
-        return Err(format!("{label} is locked by pi; try again"));
+        return Err(map_lock(format!("{label} is locked by pi; try again")));
     };
     f()
 }
 
-/// 16 random bytes from the OS as hex.
+/// `bytes` random bytes from the OS as lowercase hex.
 pub fn random_hex(bytes: usize) -> String {
-    use std::io::Read;
     let mut buf = vec![0u8; bytes];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .expect("read /dev/urandom");
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut buf))
+            .expect("read /dev/urandom");
+    }
+    #[cfg(not(unix))]
+    {
+        use sha2::{Digest, Sha256};
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut out = 0;
+        while out < buf.len() {
+            let mut h = Sha256::new();
+            h.update(std::process::id().to_le_bytes());
+            h.update(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_le_bytes());
+            h.update(crate::util::now_ms().to_le_bytes());
+            let d = h.finalize();
+            let take = (buf.len() - out).min(d.len());
+            buf[out..out + take].copy_from_slice(&d[..take]);
+            out += take;
+        }
+    }
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -4,14 +4,10 @@
 use axum::{extract::State, Json};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::process::Command;
 
-use crate::{config::home_dir, AppState};
-
-fn agent_dir() -> PathBuf {
-    std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".pi/agent"))
-}
+use crate::{config::{agent_dir, home_dir}, AppState};
 
 fn read_json(path: PathBuf) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
@@ -108,10 +104,12 @@ fn mcp(dir: &std::path::Path) -> Vec<Mcp> {
 
 pub(crate) async fn pi_version(bin: &str) -> Option<String> {
     let mut cmd = Command::new(bin);
-    cmd.arg("--version").current_dir(home_dir()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await.ok()?.ok()?;
-    let v = String::from_utf8_lossy(&out.stdout).trim().lines().last()?.trim().to_owned();
-    (out.status.success() && !v.is_empty() && v.len() < 64).then_some(v)
+    cmd.arg("--version").current_dir(home_dir());
+    let res = crate::proc::run_capped(&mut cmd, None, 64 * 1024, crate::proc::Capture::Head, Duration::from_secs(15))
+        .await
+        .ok()?;
+    let v = String::from_utf8_lossy(&res.stdout).trim().lines().last()?.trim().to_owned();
+    (res.status.success() && !v.is_empty() && v.len() < 64).then_some(v)
 }
 
 pub async fn about(State(app): State<Arc<AppState>>) -> Json<Value> {

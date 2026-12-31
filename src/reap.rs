@@ -36,7 +36,7 @@ pub fn start() {
                     let mut status = 0;
                     // SAFETY: waitpid on a pid of our own child, without blocking; it only reads the status out.
                     let r = unsafe { libc::waitpid(p, &mut status, libc::WNOHANG) };
-                    r == 0 // still running
+                    r == 0 || (r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR))
                 });
                 if pids.is_empty() {
                     return;

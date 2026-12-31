@@ -38,6 +38,7 @@
 .vscode/
 
 # local to this machine: notes, test data, tool caches
+/.runtimes/
 /.serena/
 /A_Runtime_Data/
 /docs/mock/

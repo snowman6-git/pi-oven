@@ -22,8 +22,8 @@ pub struct LoginBody {
     device: Option<String>,
 }
 
-fn issued(app: &AppState, device: Option<String>) -> Response {
-    let (token, id) = app.auth.create(device.as_deref().unwrap_or(""));
+async fn issued(app: &AppState, device: Option<String>) -> Response {
+    let (token, id) = app.auth.create_durable(device.as_deref().unwrap_or("")).await;
     Json(json!({ "token": token, "id": id })).into_response()
 }
 
@@ -38,12 +38,12 @@ pub async fn login(State(app): State<Arc<AppState>>, ConnectInfo(peer): ConnectI
         return (StatusCode::UNAUTHORIZED, "wrong token or password").into_response();
     }
     app.throttle.succeeded(ip);
-    issued(&app, body.device)
+    issued(&app, body.device).await
 }
 
 pub async fn logout(State(app): State<Arc<AppState>>, current: Option<Extension<Current>>) -> StatusCode {
     if let Some(Extension(Current(id))) = current {
-        app.auth.remove(&id);
+        app.auth.remove_durable(&id).await;
     }
     StatusCode::NO_CONTENT
 }
@@ -60,5 +60,5 @@ pub async fn sessions(State(app): State<Arc<AppState>>, current: Option<Extensio
 }
 
 pub async fn remove(State(app): State<Arc<AppState>>, Path(id): Path<String>) -> StatusCode {
-    if app.auth.remove(&id) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+    if app.auth.remove_durable(&id).await { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
 }

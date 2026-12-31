@@ -7,13 +7,33 @@
 
 use axum::{extract::Query, http::StatusCode, response::{IntoResponse, Response}, Json};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use crate::api::fail;
 
 const RUNS: &str = "async-subagent-runs";
 const MAX_FILE: u64 = 4 << 20;
+const MAX_AGENT_MD: u64 = 256 << 10;
 const MAX_STEPS: usize = 64;
+/// A subagent run whose status file has not updated for this long (or lacks a timestamp) is treated as dead.
+const STALE_MS: u64 = 10 * 60_000;
+
+/// On Unix, ensure a shared-$TMPDIR `pi-subagents-*` folder belongs to this user.
+#[cfg(unix)]
+fn owned_by_me(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    // SAFETY: geteuid has no preconditions or side effects.
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_me(_path: &Path) -> bool {
+    true
+}
 
 /// The run folder, resolved, if it is one of pi-subagents' (else `None`).
 fn run_dir(dir: &Path, temp: &Path, root_env: Option<&Path>) -> Option<PathBuf> {
@@ -25,7 +45,9 @@ fn run_dir(dir: &Path, temp: &Path, root_env: Option<&Path>) -> Option<PathBuf> 
     let root = runs.parent()?;
     let ok = match root_env {
         Some(r) => r.canonicalize().ok().as_deref() == Some(root),
-        None => temp.canonicalize().ok().as_deref() == root.parent() && root.file_name()?.to_str()?.starts_with("pi-subagents-"),
+        None => temp.canonicalize().ok().as_deref() == root.parent()
+            && root.file_name()?.to_str()?.starts_with("pi-subagents-")
+            && owned_by_me(root),
     };
     ok.then_some(d)
 }
@@ -110,11 +132,17 @@ fn read_file(d: &Path) -> Result<Value, (StatusCode, &'static str)> {
     if f.parent() != Some(d.as_path()) {
         return Err((StatusCode::FORBIDDEN, "not a subagent run folder"));
     }
-    let meta = std::fs::metadata(&f).map_err(|_| (StatusCode::NOT_FOUND, "no status yet"))?;
+    let file = std::fs::File::open(&f).map_err(|_| (StatusCode::NOT_FOUND, "no status yet"))?;
+    let meta = file.metadata().map_err(|_| (StatusCode::NOT_FOUND, "no status yet"))?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return Err((StatusCode::FORBIDDEN, "not a status file"));
     }
-    let text = std::fs::read_to_string(&f).map_err(|_| (StatusCode::NOT_FOUND, "no status yet"))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(|_| (StatusCode::NOT_FOUND, "no status yet"))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err((StatusCode::FORBIDDEN, "not a status file"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| (StatusCode::CONFLICT, "status is being written"))?;
     // the runner may be halfway through writing it: the page simply asks again
     serde_json::from_str(&text).map_err(|_| (StatusCode::CONFLICT, "status is being written"))
 }
@@ -131,6 +159,61 @@ pub async fn status(Query(q): Query<StatusQuery>) -> Response {
         Ok(Err((code, msg))) => fail(code, msg),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+/// Safe check for whether any async subagent owned by `pid` is still active (reuses `owned_by_me`, symlink checks,
+/// and `MAX_FILE` read caps). Missing `lastUpdate`/`lastActivityAt` is treated as stale.
+pub fn is_busy(pid: u32, now: u64) -> bool {
+    let temp = std::env::temp_dir();
+    let root_env = std::env::var_os("PI_SUBAGENTS_TEMP_ROOT").filter(|v| !v.is_empty()).map(PathBuf::from);
+    is_busy_in(&temp, root_env.as_deref(), pid, now)
+}
+
+pub(crate) fn is_busy_in(temp: &Path, root_env: Option<&Path>, pid: u32, now: u64) -> bool {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    match root_env {
+        Some(r) => {
+            if let Ok(c) = r.canonicalize() {
+                if owned_by_me(&c) {
+                    roots.push(c);
+                }
+            }
+        }
+        None => {
+            let Ok(temp_c) = temp.canonicalize() else { return false };
+            for e in std::fs::read_dir(&temp_c).into_iter().flatten().flatten() {
+                if !e.file_name().to_string_lossy().starts_with("pi-subagents-") {
+                    continue;
+                }
+                let Ok(c) = e.path().canonicalize() else { continue };
+                if c.parent() == Some(temp_c.as_path()) && owned_by_me(&c) {
+                    roots.push(c);
+                }
+            }
+        }
+    }
+    for root in roots {
+        let Ok(runs_c) = root.join(RUNS).canonicalize() else { continue };
+        if runs_c.parent() != Some(root.as_path()) {
+            continue;
+        }
+        for run in std::fs::read_dir(&runs_c).into_iter().flatten().flatten().take(200) {
+            let Ok(d) = run.path().canonicalize() else { continue };
+            if d.parent() != Some(runs_c.as_path()) {
+                continue;
+            }
+            let Ok(v) = read_file(&d) else { continue };
+            if !matches!(v["state"].as_str(), Some("running" | "queued" | "pending" | "starting")) {
+                continue;
+            }
+            let mine = v["completionOwnerProcess"]["pid"].as_u64() == Some(pid as u64);
+            let fresh = v["lastUpdate"].as_u64().or(v["lastActivityAt"].as_u64()).is_some_and(|t| now.saturating_sub(t) < STALE_MS);
+            if mine && fresh {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ── the agents set up (for the info tab) ─────────────────────────────────────
@@ -157,6 +240,17 @@ pub struct AgentDef {
     pub edits: bool,
 }
 
+/// Strip a matching outer pair of YAML single or double quotes without corrupting inner quotes.
+fn unquote(s: &str) -> &str {
+    if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner
+    } else if let Some(inner) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner
+    } else {
+        s
+    }
+}
+
 /// The `key: value` lines of a definition's front matter (and `runner:`'s indented ones as `runner.key`).
 fn front_matter(text: &str) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
@@ -166,12 +260,16 @@ fn front_matter(text: &str) -> std::collections::BTreeMap<String, String> {
     }
     let mut parent: Option<String> = None;
     for line in lines {
-        if line.trim() == "---" {
+        let trimmed = line.trim();
+        if trimmed == "---" {
             break;
         }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
         let indented = line.starts_with(' ') || line.starts_with('\t');
-        let Some((k, v)) = line.trim().split_once(':') else { continue };
-        let (k, v) = (k.trim(), v.trim().trim_matches(['"', '\'']));
+        let Some((k, v)) = trimmed.split_once(':') else { continue };
+        let (k, v) = (k.trim(), unquote(v.trim()));
         if indented {
             if let Some(p) = &parent {
                 out.insert(format!("{p}.{k}"), v.to_owned());
@@ -186,17 +284,33 @@ fn front_matter(text: &str) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+fn read_agent_md(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_AGENT_MD + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_AGENT_MD {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn definitions(dir: &Path, kind: &'static str, out: &mut std::collections::BTreeMap<String, (std::collections::BTreeMap<String, String>, &'static str)>) {
+    let mut seen_dirs = std::collections::HashSet::new();
     let mut stack = vec![(dir.to_path_buf(), 0)];
     while let Some((d, depth)) = stack.pop() {
+        let Ok(canon) = d.canonicalize() else { continue };
+        if !seen_dirs.insert(canon) {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten().take(500) {
             let p = e.path();
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() && depth < 4 {
+            // Use `fs::metadata` (following symlinks) so dotfiles/symlinked agent definitions are discovered cleanly.
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            if meta.is_dir() && depth < 4 {
                 stack.push((p, depth + 1));
-            } else if ft.is_file() && p.extension().is_some_and(|x| x == "md") {
-                let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            } else if meta.is_file() && p.extension().is_some_and(|x| x == "md") {
+                let Some(text) = read_agent_md(&p) else { continue };
                 let fm = front_matter(&text);
                 if let Some(name) = fm.get("name").cloned() {
                     // a later source (user over builtin, project over user) replaces the same name
@@ -235,7 +349,8 @@ pub fn agents(cwd: Option<&Path>) -> Vec<AgentDef> {
     let mut out = Vec::new();
     for (name, (fm, kind)) in found {
         let o = overrides.get(&name).cloned().unwrap_or(Value::Null);
-        if o["disabled"] == true || fm.get("disabled").is_some_and(|v| v == "true") {
+        let disabled = o["disabled"].as_bool().unwrap_or_else(|| fm.get("disabled").is_some_and(|v| v == "true"));
+        if disabled {
             continue;
         }
         let get = |k: &str| o[k].as_str().map(str::to_owned).or_else(|| fm.get(k).cloned()).filter(|v| !v.is_empty() && v != "false");
@@ -291,9 +406,9 @@ pub async fn agents_route(axum::extract::State(app): axum::extract::State<std::s
 mod tests {
     #[test]
     fn reads_front_matter_and_the_runner() {
-        let fm = front_matter("---\nname: claude-code\ndescription: \"Read-only\"\nrunner:\n  type: external-cli\n  command: claude\nthinking: high\n---\nbody: no\n");
+        let fm = front_matter("---\nname: claude-code\ndescription: \"Read 'only'\"\nrunner:\n  type: external-cli\n  command: claude\nthinking: high\n---\nbody: no\n");
         assert_eq!(fm.get("name").map(String::as_str), Some("claude-code"));
-        assert_eq!(fm.get("description").map(String::as_str), Some("Read-only"));
+        assert_eq!(fm.get("description").map(String::as_str), Some("Read 'only'"));
         assert_eq!(fm.get("runner.type").map(String::as_str), Some("external-cli"));
         assert_eq!(fm.get("runner.command").map(String::as_str), Some("claude"));
         assert_eq!(fm.get("thinking").map(String::as_str), Some("high"));

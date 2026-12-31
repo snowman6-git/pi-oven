@@ -6,11 +6,11 @@
 //! `preserve_order` would sort the keys). A file that does not parse is left alone. pi reads the value when a session
 //! starts (and on its `/reload`), so a running session keeps the number it started with.
 
-use axum::{extract::State, http::StatusCode, response::{IntoResponse, Response}, Json};
+use axum::{http::StatusCode, response::{IntoResponse, Response}, Json};
 use serde::Deserialize;
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
-use crate::{api::fail, AppState};
+use crate::api::fail;
 
 /// pi's own default.
 pub const DEFAULT_KEEP: u64 = 20_000;
@@ -171,38 +171,54 @@ pub fn current_keep(text: &str) -> Result<Option<u64>, String> {
     Ok(doc.pointer("/compaction/keepRecentTokens").and_then(|v| v.as_u64()))
 }
 
-fn read_text(p: &std::path::Path) -> Result<String, String> {
-    match std::fs::read_to_string(p) {
-        Ok(t) => Ok(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e.to_string()),
+enum SettingErr {
+    Conflict(String),
+    Io(String),
+}
+
+impl SettingErr {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Conflict(m) => fail(StatusCode::CONFLICT, format!("settings.json: {m}")),
+            Self::Io(m) => fail(StatusCode::INTERNAL_SERVER_ERROR, format!("settings.json: {m}")),
+        }
     }
 }
 
 /// One backup of the file as it was, then the new one by rename (permissions kept), so pi never reads half of it.
 fn write_text(p: &std::path::Path, text: &str) -> std::io::Result<()> {
     let mode = std::fs::metadata(p).ok().map(|m| m.permissions());
-    if let Ok(prev) = std::fs::read(p) {
-        let _ = crate::config::atomic_write_with_mode(&p.with_extension("json.bak"), &prev, mode.clone(), false);
-    }
-    crate::config::atomic_write_with_mode(p, text.as_bytes(), mode, false)
+    crate::config::atomic_write_with_backup(p, text.as_bytes(), mode, false)
 }
 
-/// Under pi's lock, and on the real file when `p` is a link (a dotfiles setup keeps its link).
-pub fn set_keep_in(p: &std::path::Path, n: u64) -> Result<(), String> {
-    let real = p.canonicalize().unwrap_or_else(|_| p.to_owned());
-    crate::config::with_lockfile(&real, "settings.json", || {
-        let text = read_text(&real)?;
-        let out = with_keep(&text, n)?;
-        write_text(&real, &out).map_err(|e| e.to_string())
+/// Under pi's lock, and on the real file when `p` is a link (even a dangling dotfiles link).
+fn set_keep_err(p: &std::path::Path, n: u64) -> Result<(), SettingErr> {
+    crate::persist::with_pi_config_err(p, "settings.json", SettingErr::Conflict, |real| {
+        let text = crate::persist::read_text_strip_bom(real).map_err(|e| SettingErr::Io(e.to_string()))?;
+        let out = with_keep(&text, n).map_err(SettingErr::Conflict)?;
+        write_text(real, &out).map_err(|e| SettingErr::Io(e.to_string()))
     })
 }
 
-pub async fn get(State(_): State<Arc<AppState>>) -> Response {
+#[cfg(test)]
+pub(crate) fn set_keep_in(p: &std::path::Path, n: u64) -> Result<(), String> {
+    set_keep_err(p, n).map_err(|e| match e {
+        SettingErr::Conflict(m) | SettingErr::Io(m) => m,
+    })
+}
+
+pub async fn get() -> Response {
     let p = path();
-    match read_text(&p).and_then(|t| current_keep(&t)) {
-        Ok(v) => Json(serde_json::json!({ "keepRecentTokens": v, "default": DEFAULT_KEEP })).into_response(),
-        Err(e) => fail(StatusCode::CONFLICT, format!("settings.json: {e}")),
+    match tokio::task::spawn_blocking(move || {
+        let real = crate::persist::resolve_symlink_target(&p);
+        let text = crate::persist::read_text_strip_bom(&real).map_err(|e| SettingErr::Io(e.to_string()))?;
+        current_keep(&text).map_err(SettingErr::Conflict)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(serde_json::json!({ "keepRecentTokens": v, "default": DEFAULT_KEEP })).into_response(),
+        Ok(Err(e)) => e.into_response(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -212,14 +228,14 @@ pub struct Set {
     keep_recent_tokens: u64,
 }
 
-pub async fn set(State(_): State<Arc<AppState>>, Json(req): Json<Set>) -> Response {
+pub async fn set(Json(req): Json<Set>) -> Response {
     if !(1..=MAX_KEEP).contains(&req.keep_recent_tokens) {
         return fail(StatusCode::BAD_REQUEST, "keepRecentTokens must be a positive number");
     }
     let p = path();
-    match tokio::task::spawn_blocking(move || set_keep_in(&p, req.keep_recent_tokens)).await {
+    match tokio::task::spawn_blocking(move || set_keep_err(&p, req.keep_recent_tokens)).await {
         Ok(Ok(())) => Json(serde_json::json!({ "keepRecentTokens": req.keep_recent_tokens, "default": DEFAULT_KEEP })).into_response(),
-        Ok(Err(e)) => fail(StatusCode::CONFLICT, format!("settings.json: {e}")),
+        Ok(Err(e)) => e.into_response(),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

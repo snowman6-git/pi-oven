@@ -29,7 +29,7 @@ pub fn changed(kind: &'static str) {
 
 /// The kind a successful write to `path` changes, if any page shows it.
 fn kind_of(method: &Method, path: &str) -> Option<&'static str> {
-    if method == Method::GET || method == Method::HEAD || method == Method::OPTIONS {
+    if method == Method::GET || method == Method::HEAD || method == Method::OPTIONS || method == Method::CONNECT {
         return None;
     }
     let p = path.strip_prefix("/api/")?;
@@ -41,8 +41,7 @@ fn kind_of(method: &Method, path: &str) -> Option<&'static str> {
         _ if p.starts_with("runtimes/") && (method == Method::DELETE && p.matches('/').count() == 1 || p.ends_with("/restart")) => "sessions",
         "models/prefs" | "models/config" => "models",
         "resume" | "auto-compact" | "pi-compaction" | "claude-cache" | "addons/lens" | "limits/poll" | "retry" | "oven/auto" => "settings",
-        "limits/refresh" => "limits",
-        "update" => "updates",
+        "update" | "oven/update" => "updates",
         "login" | "logout" => "auth",
         _ if p.starts_with("auth/sessions/") => "auth",
         _ => return None,
@@ -103,9 +102,9 @@ pub async fn stream(axum::extract::State(app): axum::extract::State<std::sync::A
     // noticed by its silence
     let ping = Event::default().data(r#"{"type":"ping"}"#);
     let mut res = Sse::new(events).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).event(ping)).into_response();
-    // a proxy that buffers (nginx does by default) would hold every event back
+    // a proxy that buffers or re-compresses (nginx/cloudflare) would hold every event back
     res.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
-    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"));
     res
 }
 
@@ -131,5 +130,7 @@ mod tests {
         assert_eq!(kind_of(&post, "/api/login"), Some("auth"));
         assert_eq!(kind_of(&del, "/api/auth/sessions/ab12"), Some("auth"));
         assert_eq!(kind_of(&post, "/api/ticket"), None);
+        assert_eq!(kind_of(&post, "/api/limits/refresh"), None);
+        assert_eq!(kind_of(&post, "/api/oven/update"), Some("updates"));
     }
 }

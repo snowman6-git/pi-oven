@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 
-use crate::{config::home_dir, fs, runtime::SpawnRequest, AppState};
+use crate::{config::home_dir, fs, runtime::SpawnRequest, util::task_dirs, AppState};
 
 pub fn fail(code: StatusCode, msg: impl ToString) -> Response {
     (code, Json(json!({ "error": msg.to_string() }))).into_response()
@@ -21,6 +21,7 @@ pub async fn info(State(app): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "home": home_dir(),
         "sessionsDir": app.sessions_dir,
         "piBin": app.pi_bin,
+        "authRequired": !app.secrets.is_empty(),
     }))
 }
 
@@ -49,17 +50,34 @@ pub struct PathQuery {
 /// Only files inside the sessions directory may be deleted.
 pub async fn delete_session(State(app): State<Arc<AppState>>, Query(q): Query<PathQuery>) -> Response {
     let Some(path) = q.path else { return fail(StatusCode::BAD_REQUEST, "path is required") };
-    // a new session's file may not be written yet (pi writes it with the first reply): its pi is still closed
-    let (Some(file), Ok(root)) = (crate::runtime::resolve_path(std::path::Path::new(&path)), app.sessions_dir.canonicalize()) else {
+    let sessions_dir = app.sessions_dir.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let file = crate::runtime::resolve_path(std::path::Path::new(&path))?;
+        let root = sessions_dir.canonicalize().ok()?;
+        Some((file, root))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((file, root)) = resolved else {
         return fail(StatusCode::NOT_FOUND, "session not found");
     };
     if !file.starts_with(&root) || file.extension().and_then(|e| e.to_str()) != Some("jsonl") {
         return fail(StatusCode::FORBIDDEN, "not a session file");
     }
+    // Hold `spawning` so a concurrent `POST /api/runtimes` cannot reopen the session while it is being closed/deleted.
+    let _spawn_guard = app.runtimes.lock_spawning().await;
     let using = app.runtimes.using_file(&file).await;
-    // a file not written yet has no folder to read: its pi was only started inside the allowed one
-    let unwritten = !file.exists() && !using.is_empty();
-    if !unwritten && !crate::scope::allows_session(app.root.as_deref(), &file) {
+    let scope_root = app.root.clone();
+    let f2 = file.clone();
+    let has_using = !using.is_empty();
+    let allowed = tokio::task::spawn_blocking(move || {
+        let unwritten = !f2.exists() && has_using;
+        unwritten || crate::scope::allows_session(scope_root.as_deref(), &f2)
+    })
+    .await
+    .unwrap_or(false);
+    if !allowed {
         return fail(StatusCode::FORBIDDEN, "outside the allowed folder");
     }
     if !using.is_empty() {
@@ -71,12 +89,13 @@ pub async fn delete_session(State(app): State<Arc<AppState>>, Query(q): Query<Pa
             app.runtimes.close_and_wait(id).await;
         }
     }
-    match std::fs::remove_file(&file) {
-        // the runtimes it closed: a page drops their chats by these, not by matching the path it last knew for them
-        // (a chat whose pi had not reported its file yet stayed on screen, cut off)
-        Ok(()) => Json(serde_json::json!({ "closed": using })).into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !using.is_empty() => Json(serde_json::json!({ "closed": using })).into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fail(StatusCode::NOT_FOUND, "session not found"),
+    match tokio::task::spawn_blocking(move || std::fs::remove_file(&file)).await {
+        Ok(Ok(())) => Json(serde_json::json!({ "closed": using })).into_response(),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound && !using.is_empty() => {
+            Json(serde_json::json!({ "closed": using })).into_response()
+        }
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => fail(StatusCode::NOT_FOUND, "session not found"),
+        Ok(Err(e)) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -85,10 +104,42 @@ pub async fn list_runtimes(State(app): State<Arc<AppState>>) -> impl IntoRespons
     Json(app.runtimes.list().await)
 }
 
-pub async fn create_runtime(State(app): State<Arc<AppState>>, Json(req): Json<SpawnRequest>) -> Response {
+fn spawn_error_status(msg: &str) -> StatusCode {
+    if msg.contains("no such runtime") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("outside the allowed folder") {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+fn runtime_with_ticket(
+    app: &AppState,
+    info: &crate::runtime::RuntimeInfo,
+    current: Option<axum::Extension<crate::auth::Current>>,
+) -> Response {
+    let mut v = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
+    if !app.secrets.is_empty() {
+        if let Some(obj) = v.as_object_mut() {
+            let of = current.map(|c| c.0 .0).unwrap_or_default();
+            obj.insert("wsTicket".into(), json!(app.auth.new_ticket(&of)));
+        }
+    }
+    Json(v).into_response()
+}
+
+pub async fn create_runtime(
+    State(app): State<Arc<AppState>>,
+    current: Option<axum::Extension<crate::auth::Current>>,
+    Json(req): Json<SpawnRequest>,
+) -> Response {
     match app.runtimes.spawn(req).await {
-        Ok(rt) => Json(&rt.info).into_response(),
-        Err(e) => fail(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Ok(rt) => runtime_with_ticket(&app, &rt.info, current),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            fail(spawn_error_status(&msg), msg)
+        }
     }
 }
 
@@ -109,26 +160,17 @@ pub struct RestartBody {
 pub async fn restart_runtime(
     State(app): State<Arc<AppState>>,
     Path(id): Path<String>,
+    current: Option<axum::Extension<crate::auth::Current>>,
     body: Option<Json<RestartBody>>,
 ) -> Response {
     let session_path = body.and_then(|b| b.0.session_path);
     match app.runtimes.restart(&id, session_path).await {
-        Ok(rt) => Json(&rt.info).into_response(),
-        Err(e) => fail(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Ok(rt) => runtime_with_ticket(&app, &rt.info, current),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            fail(spawn_error_status(&msg), msg)
+        }
     }
-}
-
-/// pi-background-tasks keeps one folder per pi process: `<project>/.pi/tasks/<session-id>-<pid>/`.
-/// The pid is the one we spawned, so the folder is found without guessing.
-fn task_dirs(cwd: &str, pid: u32) -> Vec<PathBuf> {
-    let suffix = format!("-{pid}");
-    std::fs::read_dir(PathBuf::from(cwd).join(".pi/tasks"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir() && e.file_name().to_string_lossy().ends_with(&suffix))
-        .map(|e| e.path())
-        .collect()
 }
 
 const TASK_FIELDS: [&str; 12] = [
@@ -186,16 +228,28 @@ pub async fn task_output(
         let path = task_dirs(&cwd, pid).into_iter().map(|d| d.join(format!("{task}.output"))).find(|p| p.is_file())?;
         let mut f = std::fs::File::open(path).ok()?;
         let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(want))).ok()?;
+        let seek_pos = len.saturating_sub(want);
+        f.seek(SeekFrom::Start(seek_pos)).ok()?;
         let mut buf = Vec::new();
         f.take(want).read_to_end(&mut buf).ok()?;
-        Some((len, String::from_utf8_lossy(&buf).into_owned()))
+        // If we seeked into the middle of the file, skip leading UTF-8 continuation bytes so multi-byte chars aren't split.
+        let slice = if seek_pos > 0 {
+            let skip = buf.iter().take(3).take_while(|&&b| (b & 0xC0) == 0x80).count();
+            &buf[skip..]
+        } else {
+            &buf[..]
+        };
+        Some((len, String::from_utf8_lossy(slice).into_owned()))
     })
     .await
     .ok()
     .flatten();
     match res {
-        Some((total, text)) => ([("x-total-bytes", total.to_string()), ("content-type", "text/plain; charset=utf-8".to_owned())], text).into_response(),
+        Some((total, text)) => (
+            [("x-total-bytes", total.to_string()), ("content-type", "text/plain; charset=utf-8".to_owned())],
+            text,
+        )
+            .into_response(),
         None => fail(StatusCode::NOT_FOUND, "no output yet"),
     }
 }
@@ -203,15 +257,19 @@ pub async fn task_output(
 pub async fn browse(State(app): State<Arc<AppState>>, Query(q): Query<PathQuery>) -> Response {
     let root = app.root.clone();
     let path = q.path.map(PathBuf::from).unwrap_or_else(|| root.clone().unwrap_or_else(home_dir));
-    if !crate::scope::allows(root.as_deref(), &path) {
-        return fail(StatusCode::FORBIDDEN, format!("{}: outside the allowed folder", path.display()));
-    }
     let hidden = q.hidden.unwrap_or(false);
     let p2 = path.clone();
-    // A slow disk or network folder must not hold up the other requests.
-    match tokio::task::spawn_blocking(move || fs::list_dirs(&p2, hidden, root.as_deref())).await {
+    // Run both scope check and directory listing off the async workers.
+    match tokio::task::spawn_blocking(move || {
+        if !crate::scope::allows(root.as_deref(), &p2) {
+            return Err((StatusCode::FORBIDDEN, format!("{}: outside the allowed folder", p2.display())));
+        }
+        fs::list_dirs(&p2, hidden, root.as_deref()).map_err(|e| (StatusCode::BAD_REQUEST, format!("{}: {e}", p2.display())))
+    })
+    .await
+    {
         Ok(Ok(l)) => Json(l).into_response(),
-        Ok(Err(e)) => fail(StatusCode::BAD_REQUEST, format!("{}: {e}", path.display())),
+        Ok(Err((code, msg))) => fail(code, msg),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -227,16 +285,29 @@ pub async fn mkdir(State(app): State<Arc<AppState>>, Json(b): Json<MkdirBody>) -
     if !crate::scope::folder_name_ok(&b.name) {
         return fail(StatusCode::BAD_REQUEST, "invalid folder name");
     }
-    let Ok(parent) = PathBuf::from(&b.parent).canonicalize() else { return fail(StatusCode::NOT_FOUND, "folder not found") };
-    if !parent.is_dir() || !crate::scope::allows(app.root.as_deref(), &parent) {
-        return fail(StatusCode::FORBIDDEN, "outside the allowed folder");
-    }
-    let dir = parent.join(&b.name);
     let root = app.root.clone();
-    match tokio::task::spawn_blocking(move || std::fs::create_dir(&dir).and_then(|_| fs::list_dirs(&dir, false, root.as_deref()))).await {
+    match tokio::task::spawn_blocking(move || {
+        let Ok(parent) = PathBuf::from(&b.parent).canonicalize() else {
+            return Err((StatusCode::NOT_FOUND, "folder not found".to_owned()));
+        };
+        if !parent.is_dir() || !crate::scope::allows(root.as_deref(), &parent) {
+            return Err((StatusCode::FORBIDDEN, "outside the allowed folder".to_owned()));
+        }
+        let dir = parent.join(&b.name);
+        std::fs::create_dir(&dir)
+            .and_then(|_| fs::list_dirs(&dir, false, root.as_deref()))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    (StatusCode::CONFLICT, "a folder or file with that name already exists".to_owned())
+                } else {
+                    (StatusCode::BAD_REQUEST, e.to_string())
+                }
+            })
+    })
+    .await
+    {
         Ok(Ok(l)) => Json(l).into_response(),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => fail(StatusCode::CONFLICT, "a folder or file with that name already exists"),
-        Ok(Err(e)) => fail(StatusCode::BAD_REQUEST, e),
+        Ok(Err((code, msg))) => fail(code, msg),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

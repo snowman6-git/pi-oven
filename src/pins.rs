@@ -6,7 +6,7 @@
 use axum::{extract::State, http::StatusCode, response::{IntoResponse, Response}, Json};
 use std::{path::Path, sync::{Arc, Mutex}};
 
-use crate::{api::fail, AppState};
+use crate::{api::fail, util, AppState};
 
 const FILE: &str = "pinned-sessions.json";
 const MAX: usize = 200;
@@ -26,7 +26,31 @@ fn write(pins: &[String]) -> Result<(), String> {
     crate::config::atomic_write(&path, &bytes, false).map_err(|e| e.to_string())
 }
 
-fn allowed_session(app: &AppState, raw: &str) -> Result<String, (StatusCode, &'static str)> {
+fn filter_visible(app: &AppState, mut pins: Vec<String>) -> Vec<String> {
+    let Ok(sessions_root) = app.sessions_dir.canonicalize() else {
+        return Vec::new();
+    };
+    pins.retain(|p| {
+        let Some(path) = crate::runtime::resolve_path(Path::new(p)) else {
+            return false;
+        };
+        if !path.starts_with(&sessions_root) || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            return false;
+        }
+        // When `--root` is active, never leak deleted pins whose original folder can no longer be verified inside root.
+        match app.root.as_deref() {
+            Some(root) => path.exists() && crate::scope::allows_session(Some(root), &path),
+            None => true,
+        }
+    });
+    pins
+}
+
+fn allowed_session(app: &AppState, raw: &str, pinning: bool) -> Result<String, (StatusCode, &'static str)> {
+    if pinning {
+        let file = crate::scope::resolve_existing_session(&app.sessions_dir, app.root.as_deref(), raw)?;
+        return Ok(file.to_string_lossy().into_owned());
+    }
     let (Some(file), Ok(sessions_root)) = (crate::runtime::resolve_path(Path::new(raw)), app.sessions_dir.canonicalize()) else {
         return Err((StatusCode::BAD_REQUEST, "bad path"));
     };
@@ -41,15 +65,8 @@ fn allowed_session(app: &AppState, raw: &str) -> Result<String, (StatusCode, &'s
 
 pub async fn get(State(app): State<Arc<AppState>>) -> Response {
     match tokio::task::spawn_blocking(move || {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pins = read();
-        if let Ok(sessions_root) = app.sessions_dir.canonicalize() {
-            pins.retain(|p| {
-                let path = Path::new(p);
-                path.starts_with(&sessions_root) && (!path.exists() || crate::scope::allows_session(app.root.as_deref(), path))
-            });
-        }
-        pins
+        let _g = util::lock(&LOCK);
+        filter_visible(&app, read())
     })
     .await
     {
@@ -64,14 +81,14 @@ pub struct Set {
     pinned: bool,
 }
 
-/// Pin or unpin one session; answers with every pin, newest pin last.
+/// Pin or unpin one session; answers with visible pins, newest pin last.
 pub async fn set(State(app): State<Arc<AppState>>, Json(req): Json<Set>) -> Response {
     if req.path.is_empty() || req.path.len() > 4096 || !req.path.ends_with(".jsonl") {
         return fail(StatusCode::BAD_REQUEST, "bad path");
     }
     match tokio::task::spawn_blocking(move || -> Result<Vec<String>, (StatusCode, String)> {
-        let target = allowed_session(&app, &req.path).map_err(|(c, m)| (c, m.to_owned()))?;
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let target = allowed_session(&app, &req.path, req.pinned).map_err(|(c, m)| (c, m.to_owned()))?;
+        let _g = util::lock(&LOCK);
         let mut pins = read();
         pins.retain(|p| p != &req.path && p != &target && Path::new(p).exists());
         if req.pinned {
@@ -81,7 +98,7 @@ pub async fn set(State(app): State<Arc<AppState>>, Json(req): Json<Set>) -> Resp
             pins.push(target);
         }
         write(&pins).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok(pins)
+        Ok(filter_visible(&app, pins))
     })
     .await
     {

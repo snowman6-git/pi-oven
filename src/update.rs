@@ -17,13 +17,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::process::Command;
 
-use crate::{api::fail, config::home_dir, AppState};
+use crate::{api::fail, config::home_dir, proc::{run_capped, strip_ansi, Capture}, AppState};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,18 +43,57 @@ impl Offer {
 pub struct Updates {
     offer: Mutex<Option<(Offer, u64)>>,
     running: tokio::sync::Mutex<()>,
-    /// The server's own look at pi: `[installed, latest]` when newer, and when it last looked (0: never).
-    pi: Mutex<(Option<[String; 2]>, u64)>,
+    /// The server's own look at pi: `(installed_latest, last_checked_ms, generation)`.
+    /// Generation increments on `installed(true, _)` so an in-flight `check_pi` never writes stale results back.
+    pi: Mutex<(Option<[String; 2]>, u64, u64)>,
 }
 
 /// pi's own address for its newest version (what pi-updater asks).
 const LATEST_PI: &str = "https://pi.dev/api/latest-version";
 const PI_CHECK_MS: u64 = 6 * 3600 * 1000;
 
-/// "1.10.0" > "1.9.2"; a pre-release tail ("-beta.1") is ignored.
+/// Compare semver prerelease dot-separated identifiers (e.g. `beta.2` > `beta.1`, `beta.10` > `beta.2`).
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    for (x, y) in a.split('.').zip(b.split('.')) {
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.split('.').count().cmp(&b.split('.').count())
+}
+
+/// Semver comparison: "1.10.0" > "1.9.2", "1.6.0" == "1.6", "1.6.0" > "1.6.0-beta.1", "1.6.0-beta.2" > "1.6.0-beta.1".
 fn newer(latest: &str, current: &str) -> bool {
-    let parts = |v: &str| -> Vec<u64> { v.trim_start_matches('v').split(['-', '+']).next().unwrap_or("").split('.').map(|x| x.parse().unwrap_or(0)).collect() };
-    parts(latest) > parts(current)
+    fn parse(v: &str) -> (Vec<u64>, Option<&str>) {
+        let v = v.trim_start_matches('v').split('+').next().unwrap_or("");
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            Some((c, _)) => (c, None),
+            None => (v, None),
+        };
+        (core.split('.').map(|x| x.parse().unwrap_or(0)).collect(), pre)
+    }
+    let (a, a_pre) = parse(latest);
+    let (b, b_pre) = parse(current);
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) | (None, None) => false,
+        (Some(ap), Some(bp)) => cmp_prerelease(ap, bp) == std::cmp::Ordering::Greater,
+    }
 }
 
 /// pi-updater's notice ("Updates available: pi 1.5.2 → 1.6.0 · extensions: a, b. Run /update to install.").
@@ -81,14 +119,15 @@ pub fn from_notify(line: &str) -> Option<Offer> {
 
 impl Updates {
     /// Look at pi's version if it has not been looked at for a while (in the background; the next status has it).
-    pub fn check_pi(self: &Arc<Self>, pi_bin: &str, now: u64) {
-        {
-            let mut g = self.pi.lock().unwrap();
+    pub(crate) fn check_pi(self: &Arc<Self>, pi_bin: &str, now: u64) {
+        let gen = {
+            let mut g = crate::util::lock(&self.pi);
             if g.1 != 0 && now.saturating_sub(g.1) < PI_CHECK_MS {
                 return;
             }
             g.1 = now;
-        }
+            g.2
+        };
         let (me, bin) = (self.clone(), pi_bin.to_owned());
         tokio::spawn(async move {
             let (cur, latest) = tokio::join!(crate::about::pi_version(&bin), async {
@@ -101,13 +140,23 @@ impl Updates {
                 (Some(_), Some(_)) => None,
                 _ => {
                     // could not tell: look again in a few minutes, not in six hours
-                    me.pi.lock().unwrap().1 = now.saturating_sub(PI_CHECK_MS - 5 * 60_000);
+                    let mut g = crate::util::lock(&me.pi);
+                    if g.2 == gen {
+                        g.1 = now.saturating_sub(PI_CHECK_MS - 5 * 60_000);
+                    }
                     return;
                 }
             };
-            let news = found.is_some();
-            me.pi.lock().unwrap().0 = found;
-            if news {
+            let changed = {
+                let mut g = crate::util::lock(&me.pi);
+                if g.2 != gen {
+                    return; // an update installed while we were checking: discard stale result
+                }
+                let changed = g.0 != found;
+                g.0 = found;
+                changed
+            };
+            if changed {
                 crate::events::changed("updates");
             }
         });
@@ -168,28 +217,31 @@ pub fn from_prompt(line: &str) -> Option<(String, Offer)> {
 
 impl Updates {
     pub fn offered(&self, offer: Offer, now: u64) {
-        *self.offer.lock().unwrap() = Some((offer, now));
+        *crate::util::lock(&self.offer) = Some((offer, now));
         crate::events::changed("updates");
     }
 
     fn current(&self, now: u64) -> Option<Offer> {
-        let mut g = self.offer.lock().unwrap();
+        let mut g = crate::util::lock(&self.offer);
         if g.as_ref().is_some_and(|(_, at)| now.saturating_sub(*at) > STALE_MS) {
             *g = None;
         }
         let mut offer = g.as_ref().map(|(o, _)| o.clone()).unwrap_or_default();
         // pi itself, as the server found it, when pi-updater said nothing of it
         if offer.pi.is_none() {
-            offer.pi = self.pi.lock().unwrap().0.clone();
+            offer.pi = crate::util::lock(&self.pi).0.clone();
         }
         (!offer.is_empty()).then_some(offer)
     }
 
     fn installed(&self, pi: bool, extensions: bool) {
         if pi {
-            *self.pi.lock().unwrap() = (None, 0); // look again: the next status finds the version now installed
+            let mut g = crate::util::lock(&self.pi);
+            g.0 = None;
+            g.1 = 0;
+            g.2 = g.2.wrapping_add(1);
         }
-        let mut g = self.offer.lock().unwrap();
+        let mut g = crate::util::lock(&self.offer);
         if let Some((o, _)) = g.as_mut() {
             if pi {
                 o.pi = None;
@@ -212,9 +264,10 @@ struct Status {
 }
 
 pub async fn status(State(app): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let u = &app.runtimes.updates;
-    u.check_pi(&app.pi_bin, crate::runtime::now_ms());
-    let s = Status { offer: u.current(crate::runtime::now_ms()), running: u.running.try_lock().is_err() };
+    let u = &app.services.updates;
+    let now = crate::util::now_ms();
+    u.check_pi(&app.pi_bin, now);
+    let s = Status { offer: u.current(now), running: u.running.try_lock().is_err() };
     Json(serde_json::to_value(s).unwrap_or_default())
 }
 
@@ -222,26 +275,6 @@ pub async fn status(State(app): State<Arc<AppState>>) -> Json<serde_json::Value>
 pub struct Run {
     /// "pi", "extensions" or "all"
     target: String,
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for d in it.by_ref() {
-                    if ('@'..='~').contains(&d) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 fn tail(s: &str) -> String {
@@ -252,8 +285,11 @@ fn tail(s: &str) -> String {
     }
 }
 
+const MAX_UPDATE_BYTES: usize = 512 * 1024;
+
 /// Runs `pi update` with fixed arguments from the home folder (so no project's own packages are involved) and no
-/// stdin (so a question fails instead of waiting forever).
+/// stdin (so a question fails instead of waiting forever). Drains pipes to EOF with rolling tail capture so verbose
+/// updates never hit SIGPIPE and the final lines are preserved.
 pub async fn run(State(app): State<Arc<AppState>>, Json(req): Json<Run>) -> Response {
     let (pi, ext) = match req.target.as_str() {
         "pi" => (true, false),
@@ -261,7 +297,7 @@ pub async fn run(State(app): State<Arc<AppState>>, Json(req): Json<Run>) -> Resp
         "all" => (true, true),
         _ => return fail(StatusCode::BAD_REQUEST, tr!("target은 pi, extensions, all 중 하나여야 합니다", "target must be pi, extensions or all")),
     };
-    let u = &app.runtimes.updates;
+    let u = &app.services.updates;
     let Ok(_one) = u.running.try_lock() else { return fail(StatusCode::CONFLICT, tr!("이미 업데이트가 진행 중입니다", "an update is already running")) };
 
     let mut cmd = Command::new(&app.pi_bin);
@@ -272,20 +308,27 @@ pub async fn run(State(app): State<Arc<AppState>>, Json(req): Json<Run>) -> Resp
     if ext {
         cmd.arg("--extensions");
     }
-    cmd.current_dir(home_dir()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.current_dir(home_dir());
     tracing::info!(target = %req.target, "pi update");
-    let out = match tokio::time::timeout(RUN_TIMEOUT, cmd.output()).await {
-        Err(_) => return fail(StatusCode::GATEWAY_TIMEOUT, tr!("pi update가 5분 안에 끝나지 않았습니다", "pi update did not finish in 5 minutes")),
-        Ok(Err(e)) => return fail(StatusCode::INTERNAL_SERVER_ERROR, tr!(format!("{}을(를) 실행하지 못했습니다: {e}", app.pi_bin), format!("could not start {}: {e}", app.pi_bin))),
-        Ok(Ok(o)) => o,
+    let res = match run_capped(&mut cmd, None, MAX_UPDATE_BYTES, Capture::Tail, RUN_TIMEOUT).await {
+        Ok(r) => r,
+        Err(e) if e == "command timed out" => {
+            return fail(StatusCode::GATEWAY_TIMEOUT, tr!("pi update가 5분 안에 끝나지 않았습니다", "pi update did not finish in 5 minutes"));
+        }
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                tr!(format!("{}을(를) 실행하지 못했습니다: {e}", app.pi_bin), format!("could not start {}: {e}", app.pi_bin)),
+            );
+        }
     };
-    let text = strip_ansi(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
-    if out.status.success() {
+    let text = strip_ansi(&format!("{}\n{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
+    if res.status.success() {
         u.installed(pi, ext);
     } else {
-        tracing::warn!(code = ?out.status.code(), "pi update failed");
+        tracing::warn!(code = ?res.status.code(), "pi update failed");
     }
-    Json(serde_json::json!({ "ok": out.status.success(), "code": out.status.code(), "output": tail(&text) })).into_response()
+    Json(serde_json::json!({ "ok": res.status.success(), "code": res.status.code(), "output": tail(&text) })).into_response()
 }
 
 
@@ -328,6 +371,10 @@ mod tests {
         assert!(newer("1.6.0", "1.5.2"));
         assert!(!newer("1.5.2", "1.5.2"));
         assert!(!newer("1.6.0-beta.1", "1.6.0"));
+        assert!(newer("1.6.0-beta.2", "1.6.0-beta.1"));
+        assert!(newer("1.6.0-beta.10", "1.6.0-beta.2"));
+        assert!(newer("1.6.0-rc.1", "1.6.0-beta.9"));
+        assert!(!newer("1.6.0-beta.1", "1.6.0-beta.2"));
     }
 
     #[test]

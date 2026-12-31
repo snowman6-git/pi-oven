@@ -16,7 +16,7 @@ use axum::{extract::State, http::StatusCode, response::{IntoResponse, Response},
 use serde::{Deserialize, Serialize};
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
-use crate::{api::fail, AppState};
+use crate::{api::fail, persist::JsonStore, util::{lock, now_ms, task_dirs}, AppState};
 
 pub const DEFAULT_IDLE_MINUTES: u32 = 50;
 pub const DEFAULT_MIN_TOKENS: u64 = 120_000;
@@ -90,8 +90,7 @@ pub type DoneWindow = (String, u32, u64);
 
 /// The settings, shared by every session and device.
 pub struct AutoCompact {
-    s: Mutex<Settings>,
-    file: PathBuf,
+    store: JsonStore<Settings>,
     /// The plan windows already acted on near their limit, by session file (kept while the server runs).
     limit_done: Mutex<std::collections::HashMap<String, Vec<DoneWindow>>>,
 }
@@ -104,34 +103,30 @@ impl Default for AutoCompact {
 
 impl AutoCompact {
     pub fn load(file: PathBuf) -> Self {
-        let s = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Settings>(&b).ok()).filter(|s| s.check().is_ok()).unwrap_or_default();
-        Self { s: Mutex::new(s), file, limit_done: Default::default() }
+        let store = JsonStore::load_checked(file, false, false, |s: &Settings| s.check().is_ok());
+        Self { store, limit_done: Default::default() }
     }
 
     pub fn file(&self) -> &Path {
-        &self.file
+        self.store.file()
     }
 
     pub fn get(&self) -> Settings {
-        self.s.lock().unwrap().clone()
+        self.store.get()
     }
 
     /// Saved first: a setting that could not be written is not applied either.
     fn set(&self, s: Settings) -> std::io::Result<()> {
-        let mut g = self.s.lock().unwrap();
-        let bytes = serde_json::to_vec(&s).unwrap_or_default();
-        crate::config::atomic_write(&self.file, &bytes, false)?;
-        *g = s;
-        Ok(())
+        self.store.set(s)
     }
 
     pub fn limit_done(&self, session: &str) -> Vec<DoneWindow> {
-        self.limit_done.lock().unwrap().get(session).cloned().unwrap_or_default()
+        lock(&self.limit_done).get(session).cloned().unwrap_or_default()
     }
 
     pub fn mark_limit_done(&self, session: &str, window: DoneWindow) {
-        let now = crate::runtime::now_ms();
-        let mut map = self.limit_done.lock().unwrap();
+        let now = now_ms();
+        let mut map = lock(&self.limit_done);
         let list = map.entry(session.to_owned()).or_default();
         list.retain(|(_, _, reset_at)| *reset_at + 10 * 60_000 > now);
         list.push(window);
@@ -212,17 +207,13 @@ pub fn near_limit(entry: &crate::limits::Entry, now: u64, percent: u32, done: &[
 }
 
 const BG_ACTIVE: &str = "running";
-/// A run whose status file was not touched for this long is taken as dead (a crashed runner leaves "running").
-const SUBAGENT_STALE_MS: u64 = 10 * 60_000;
 
 /// Is something still going on beside pi's own run: a background task or an asynchronous subagent of this pi
 /// (pi-background-tasks and pi-subagents keep their state in files, and name the pi by its pid)? Reads files: not on the
 /// async workers.
 pub fn others_busy(cwd: &str, pid: u32, now: u64) -> bool {
-    let suffix = format!("-{pid}");
-    let tasks = std::fs::read_dir(PathBuf::from(cwd).join(".pi/tasks")).into_iter().flatten().flatten().filter(|e| e.path().is_dir() && e.file_name().to_string_lossy().ends_with(&suffix));
-    for dir in tasks {
-        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+    for dir in task_dirs(cwd, pid) {
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
             if !name.ends_with(".json") || name.ends_with(".attestation.json") {
                 continue;
@@ -233,33 +224,11 @@ pub fn others_busy(cwd: &str, pid: u32, now: u64) -> bool {
             }
         }
     }
-    subagents_busy(&std::env::temp_dir(), std::env::var_os("PI_SUBAGENTS_TEMP_ROOT").filter(|v| !v.is_empty()).map(PathBuf::from).as_deref(), pid, now)
-}
-
-fn subagents_busy(temp: &Path, root_env: Option<&Path>, pid: u32, now: u64) -> bool {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    match root_env {
-        Some(r) => roots.push(r.to_owned()),
-        None => roots.extend(std::fs::read_dir(temp).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("pi-subagents-")).map(|e| e.path())),
-    }
-    for root in roots {
-        for run in std::fs::read_dir(root.join("async-subagent-runs")).into_iter().flatten().flatten() {
-            let Some(v) = std::fs::read_to_string(run.path().join("status.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
-            if !matches!(v["state"].as_str(), Some("running" | "queued" | "pending" | "starting")) {
-                continue;
-            }
-            let mine = v["completionOwnerProcess"]["pid"].as_u64() == Some(pid as u64);
-            let fresh = v["lastUpdate"].as_u64().or(v["lastActivityAt"].as_u64()).is_none_or(|t| now.saturating_sub(t) < SUBAGENT_STALE_MS);
-            if mine && fresh {
-                return true;
-            }
-        }
-    }
-    false
+    crate::subagents::is_busy(pid, now)
 }
 
 pub async fn get(State(app): State<Arc<AppState>>) -> Json<Settings> {
-    Json(app.runtimes.auto.get())
+    Json(app.services.auto.get())
 }
 
 pub async fn put(State(app): State<Arc<AppState>>, Json(mut req): Json<Settings>) -> Response {
@@ -267,11 +236,16 @@ pub async fn put(State(app): State<Arc<AppState>>, Json(mut req): Json<Settings>
     if let Err(e) = req.check() {
         return fail(StatusCode::BAD_REQUEST, e);
     }
-    if let Err(e) = app.runtimes.auto.set(req.clone()) {
-        tracing::warn!("could not save the compaction settings: {e}");
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save: {e}"));
+    let svc = app.services.clone();
+    let to_save = req.clone();
+    match tokio::task::spawn_blocking(move || svc.auto.set(to_save)).await {
+        Ok(Ok(())) => Json(req).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("could not save the compaction settings: {e}");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save: {e}"))
+        }
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    Json(req).into_response()
 }
 
 #[cfg(test)]
@@ -383,12 +357,15 @@ mod tests {
         let now = 1_000_000_000;
         let put = |state: &str, pid: u32, sess: &str, upd: u64| std::fs::write(run.join("status.json"), format!(r#"{{"state":"{state}","sessionId":"{sess}","completionOwnerProcess":{{"pid":{pid}}},"lastUpdate":{upd}}}"#)).unwrap();
         put("running", 4242, "/s/a.jsonl", now);
-        assert!(subagents_busy(&dir, Some(&root), 4242, now));
-        assert!(!subagents_busy(&dir, Some(&root), 1, now), "another pi's");
+        assert!(crate::subagents::is_busy_in(&dir, Some(&root), 4242, now));
+        assert!(!crate::subagents::is_busy_in(&dir, Some(&root), 1, now), "another pi's");
         put("complete", 4242, "/s/a.jsonl", now);
-        assert!(!subagents_busy(&dir, Some(&root), 4242, now));
+        assert!(!crate::subagents::is_busy_in(&dir, Some(&root), 4242, now));
         put("running", 4242, "/s/a.jsonl", now - 11 * 60_000);
-        assert!(!subagents_busy(&dir, Some(&root), 4242, now), "a runner that went quiet is not work");
+        assert!(!crate::subagents::is_busy_in(&dir, Some(&root), 4242, now), "a runner that went quiet is not work");
+        // missing lastUpdate/lastActivityAt is treated as stale rather than active forever
+        std::fs::write(run.join("status.json"), r#"{"state":"running","completionOwnerProcess":{"pid":4242}}"#).unwrap();
+        assert!(!crate::subagents::is_busy_in(&dir, Some(&root), 4242, now));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

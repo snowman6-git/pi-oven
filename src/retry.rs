@@ -12,37 +12,31 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::{path::PathBuf, sync::Arc};
 
-use crate::{api::fail, runtime::now_ms, AppState};
+use crate::{api::fail, persist::BoolSetting, util::now_ms, AppState};
 
 pub const INTERVAL_MS: u64 = 60 * 60 * 1000;
 pub const MAX_TRIES: u32 = 100;
 /// What pi calls a retry the user stopped: that is not a failure to carry on from.
-const CANCELLED: &str = "Retry cancelled";
+pub const CANCELLED: &str = "Retry cancelled";
 pub const TRY_COMMAND: &str = r#"{"type":"prompt","message":"/oven-retry"}"#;
 /// Read models.json again (the same bundled extension).
 pub const MODELS_COMMAND: &str = r#"{"type":"prompt","message":"/oven-models"}"#;
 
 /// The on/off switch, shared by every session and device. On unless turned off.
 pub struct Long {
-    on: AtomicBool,
-    file: Option<PathBuf>,
+    setting: Option<BoolSetting>,
     /// Without the extension there is nothing to run: `/oven-retry` would go to the model as text.
     available: bool,
 }
 
 impl Long {
     pub fn load(extension: Option<&PathBuf>) -> Self {
-        let file = extension.and_then(|e| e.parent()).map(|d| d.join("long-retry"));
-        let off = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|v| v.trim() == "off");
-        Self { on: AtomicBool::new(!off), file, available: extension.is_some() }
+        let setting = extension
+            .and_then(|e| e.parent())
+            .map(|d| BoolSetting::load(d.join("long-retry"), true));
+        Self { setting, available: extension.is_some() }
     }
 
     /// The bundled extension is there (its commands can be run).
@@ -51,13 +45,14 @@ impl Long {
     }
 
     pub fn enabled(&self) -> bool {
-        self.available && self.on.load(Ordering::Relaxed)
+        self.available && self.setting.as_ref().is_none_or(BoolSetting::get)
     }
 
     fn set(&self, on: bool) -> std::io::Result<()> {
-        self.on.store(on, Ordering::Relaxed);
-        let Some(file) = &self.file else { return Ok(()) };
-        crate::config::atomic_write(file, if on { b"on" } else { b"off" }, false)
+        if let Some(s) = &self.setting {
+            s.set(on)?;
+        }
+        Ok(())
     }
 }
 
@@ -86,28 +81,6 @@ pub enum Event {
     Started,
     Settled,
     Failed(String),
-}
-
-/// The events of pi that matter here. Looks at the start of the line first: this runs for every line pi prints.
-pub fn read(line: &str) -> Option<Event> {
-    if line.starts_with(r#"{"type":"agent_start""#) {
-        return Some(Event::Started);
-    }
-    if line.starts_with(r#"{"type":"agent_settled""#) {
-        return Some(Event::Settled);
-    }
-    if !line.starts_with(r#"{"type":"auto_retry_end""#) {
-        return None;
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct End {
-        success: bool,
-        final_error: Option<String>,
-    }
-    let end: End = serde_json::from_str(line).ok()?;
-    let error = end.final_error.unwrap_or_default();
-    (!end.success && error != CANCELLED).then_some(Event::Failed(error))
 }
 
 #[derive(Debug, PartialEq)]
@@ -163,7 +136,7 @@ fn mode(long: &Long) -> Json<Mode> {
 }
 
 pub async fn get_mode(State(app): State<Arc<AppState>>) -> Json<Mode> {
-    mode(&app.runtimes.long)
+    mode(&app.services.long)
 }
 
 #[derive(Deserialize)]
@@ -172,14 +145,19 @@ pub struct SetMode {
 }
 
 pub async fn set_mode(State(app): State<Arc<AppState>>, Json(req): Json<SetMode>) -> Response {
-    let long = &app.runtimes.long;
-    if !long.available {
+    if !app.services.long.available {
         return fail(StatusCode::CONFLICT, tr!("이 서버에는 재시도 확장이 설치되지 않았습니다", "the retry extension is not installed on this server"));
     }
-    if let Err(e) = long.set(req.enabled) {
-        tracing::warn!("could not save the 100h mode: {e}"); // still applies until the server restarts
+    let svc = app.services.clone();
+    let res = tokio::task::spawn_blocking(move || svc.long.set(req.enabled)).await;
+    match res {
+        Ok(Ok(())) => mode(&app.services.long).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("could not save the 100h mode: {e}");
+            fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save: {e}"))
+        }
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    mode(long).into_response()
 }
 
 #[derive(Deserialize)]
@@ -204,16 +182,6 @@ mod tests {
 
     fn failed() -> Event {
         Event::Failed("503".into())
-    }
-
-    #[test]
-    fn reads_only_what_it_needs() {
-        assert_eq!(read(r#"{"type":"agent_start"}"#), Some(Event::Started));
-        assert_eq!(read(r#"{"type":"agent_settled","aborted":false}"#), Some(Event::Settled));
-        assert_eq!(read(r#"{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"503"}"#), Some(failed()));
-        assert_eq!(read(r#"{"type":"auto_retry_end","success":false,"attempt":1,"finalError":"Retry cancelled"}"#), None);
-        assert_eq!(read(r#"{"type":"auto_retry_end","success":true,"attempt":2}"#), None);
-        assert_eq!(read(r#"{"type":"message_end","note":"agent_start"}"#), None);
     }
 
     #[test]
