@@ -24,7 +24,7 @@ function hash(s: string): string {
 /** The same message always gets the same key, whatever the order things loaded in. */
 export const messageKey = (role: string, text: string, ts?: number) => `${role}:${ts ?? 0}:${hash(text)}`;
 
-export const firstLine = (text: string, max = 60) => {
+const firstLine = (text: string, max = 60) => {
   const line = text.trim().split('\n')[0].replace(/\s+/g, ' ');
   return line.length > max ? line.slice(0, max) + '…' : line || t('pins.emptyMsg');
 };

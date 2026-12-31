@@ -13,7 +13,7 @@ interface Saved { fx: StreamFx; liveFx: StreamFx; font: FontSize; family: FontFa
 const defaults: Saved = { fx: 'bounce', liveFx: 'bounce', font: 'normal', family: 'maple', thinkingOpen: true, toolImages: 'always', metaContext: true, metaLimits: true, metaLimitText: true, extNotices: true, subagentView: 'chips', subagentInfo: 'tree', hideDupAccounts: false, liveIgnoreExt: '' };
 
 /** Parse a comma/space-separated extension list (e.g. ".log, *.lock, map") into normalized ".ext" suffixes. */
-export function parseIgnoreExts(raw: string): string[] {
+function parseIgnoreExts(raw: string): string[] {
   const out: string[] = [];
   for (const part of raw.split(/[\s,;]+/)) {
     const clean = part.trim().replace(/^\*+/, '').replace(/^\.+/, '').toLowerCase();
@@ -90,11 +90,18 @@ export const settings = new Settings();
 
 // Where the API lives. Empty means "the server that served this page"; a Tauri build points it elsewhere.
 const SERVER_KEY = 'pi-oven.server';
-export const serverUrl = {
+function readServerUrl(): string {
+  try { return (localStorage.getItem(SERVER_KEY) ?? '').replace(/\/+$/, ''); } catch { return ''; }
+}
+class ServerUrlStore {
+  #v = $state(readServerUrl());
   get value(): string {
-    try { return (localStorage.getItem(SERVER_KEY) ?? '').replace(/\/+$/, ''); } catch { return ''; }
-  },
+    return this.#v;
+  }
   set value(v: string) {
-    try { v.trim() ? localStorage.setItem(SERVER_KEY, v.trim().replace(/\/+$/, '')) : localStorage.removeItem(SERVER_KEY); } catch { /* private mode */ }
-  },
-};
+    const clean = v.trim().replace(/\/+$/, '');
+    this.#v = clean;
+    try { clean ? localStorage.setItem(SERVER_KEY, clean) : localStorage.removeItem(SERVER_KEY); } catch { /* private mode */ }
+  }
+}
+export const serverUrl = new ServerUrlStore();

@@ -1,6 +1,6 @@
 // What Baton Touch did, as one line for the chat: from the server's `oven_baton` frame and from the note it keeps in
 // the session (`oven-baton` custom message, the same fields), so a reload shows the same line.
-import { t } from './i18n';
+import { t } from './i18n.ts';
 import { clock } from './util.ts';
 
 export interface BatonNote {

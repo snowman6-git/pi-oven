@@ -7,10 +7,11 @@
   import { branchCount, buildTurns, type Turn } from '../lib/tree';
   import { relativeTime } from '../lib/util';
   import Icon from './Icon.svelte';
+  import Modal from './ui/Modal.svelte';
 
   let { target }: { target: { path: string; cwd: string; title: string } } = $props();
 
-  let dlg: HTMLDialogElement;
+  let dlg = $state<HTMLDialogElement>();
   let data = $state<SessionTree | null>(null);
   let error = $state<string | null>(null);
   let openId = $state<string | null>(null);
@@ -20,7 +21,6 @@
   const branches = $derived(tree ? branchCount(tree) : 0);
 
   $effect(() => {
-    dlg.showModal();
     let alive = true;
     api.sessionTree(target.path).then(
       (t) => {
@@ -37,7 +37,7 @@
 
   // Bring the opened row into view once the list is there.
   $effect(() => {
-    if (tree && openId) queueMicrotask(() => dlg.querySelector('[data-open="true"]')?.scrollIntoView({ block: 'center' }));
+    if (tree && openId && dlg) queueMicrotask(() => dlg?.querySelector('[data-open="true"]')?.scrollIntoView({ block: 'center' }));
   });
 
   const clip = (s: string, n = 90) => (s.length > n ? s.slice(0, n) + '…' : s);
@@ -50,7 +50,7 @@
       const b = mode === 'here'
         ? await api.branchSession(target.path, t.tip.id)
         : await api.branchSession(target.path, t.user?.parentId ?? null, t.user!.id);
-      dlg.close();
+      dlg?.close();
       await app.openBranch(b);
     } catch (e) {
       error = (e as Error).message;
@@ -60,14 +60,14 @@
   }
 </script>
 
-<dialog bind:this={dlg} onclose={() => (app.treeTarget = null)} aria-labelledby="tree-title">
+<Modal bind:dialog={dlg} width="680px" maxHeight="min(780px, calc(100dvh - 24px))" fullscreenMobile labelledby="tree-title" onclose={() => (app.treeTarget = null)}>
   <div class="box">
     <header>
       <div class="hd">
         <h2 id="tree-title">{tr('tree.title')}</h2>
         <p class="sub" data-priv="titles">{target.title}</p>
       </div>
-      <button class="btn quiet" type="button" onclick={() => dlg.close()}>{S.close}</button>
+      <button class="btn quiet" type="button" onclick={() => dlg?.close()}>{S.close}</button>
     </header>
 
     {#if error}<p class="err" role="alert">{error}</p>{/if}
@@ -119,24 +119,13 @@
       {/if}
     {/if}
   </div>
-</dialog>
+</Modal>
 
 <style>
-  dialog {
-    border: 1px solid var(--rule);
-    border-radius: 14px;
-    background: var(--raised);
-    color: var(--ink);
-    padding: 0;
-    width: min(680px, calc(100vw - 24px));
-    max-height: min(780px, calc(100dvh - 24px));
-    box-shadow: var(--shadow);
-  }
-  dialog::backdrop { background: var(--scrim); }
   .box { padding: 0 20px 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
   header {
     display: flex; justify-content: space-between; align-items: center; gap: 12px;
-    position: sticky; top: 0; padding: 16px 0 6px; background: var(--raised); z-index: 1;
+    position: sticky; top: 0; padding: 16px 0 6px; background: var(--raised); z-index: var(--z-sticky);
   }
   .hd { min-width: 0; }
   h2 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
@@ -162,7 +151,7 @@
     width: 10px; height: 10px; margin-top: 5px; border-radius: 50%;
     border: 1.5px solid var(--ink-3); background: transparent;
   }
-  .dot.on { background: var(--heat); border-color: var(--heat); }
+  .dot.on { background: var(--accent); border-color: var(--accent); }
   .main { display: grid; gap: 1px; min-width: 0; }
   .name { overflow-wrap: anywhere; }
   li:not(.path) .name { color: var(--ink-2); }
@@ -180,7 +169,6 @@
   .a { color: var(--ink-2); font-size: 13.5px; }
   .acts { display: flex; flex-wrap: wrap; gap: 8px; }
   @media (max-width: 720px) {
-    dialog { width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
     .box { padding: 0 16px calc(20px + env(safe-area-inset-bottom)); }
     header { padding-top: calc(14px + env(safe-area-inset-top)); }
     li { margin-left: calc(var(--depth) * 12px); }

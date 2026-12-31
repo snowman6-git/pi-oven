@@ -20,6 +20,14 @@
     return () => clearInterval(clock);
   });
 
+  // Suppress 'connecting' strip on fast local opens (< 300ms) or while Transcript already shows its centered initial spinner.
+  let showConnecting = $state(false);
+  $effect(() => {
+    if (chat.link !== 'connecting' || !chat.loaded) { showConnecting = false; return; }
+    const t = setTimeout(() => (showConnecting = true), 300);
+    return () => clearTimeout(t);
+  });
+
   let editing = $state(false);
   let draft = $state('');
   let menu = $state<'more' | null>(null);
@@ -48,7 +56,7 @@
 
   <div class="id">
     {#if editing}
-      <input class="field name" bind:value={draft} use:autofocus onblur={commitRename}
+      <input class="field name" data-priv="titles" bind:value={draft} use:autofocus onblur={commitRename}
         onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing) commitRename(); if (e.key === 'Escape') editing = false; }} />
     {:else}
       <button class="title" type="button" onclick={startRename} title={S.rename} data-priv="titles">{title}</button>
@@ -82,7 +90,7 @@
   </div>
 </header>
 
-{#if chat.link !== 'open' || chat.compacting || chat.retry || chat.long || chat.resume}
+{#if (chat.link !== 'open' && (chat.link !== 'connecting' || showConnecting)) || chat.compacting || chat.retry || chat.long || chat.resume}
   {@const long = chat.link === 'open' && !chat.compacting ? chat.long : null}
   {@const resume = chat.link === 'open' && !chat.compacting && !long ? chat.resume : null}
   <div class="strip" class:bad={chat.link === 'exited'} class:long={!!long || !!resume} role="status">
@@ -184,7 +192,7 @@
     width: 320px;
     max-height: min(420px, 70vh);
     overflow: auto;
-    z-index: 20;
+    z-index: var(--z-sheet);
     padding: 6px;
     background: var(--raised);
     border: 1px solid var(--rule);
@@ -298,7 +306,7 @@
       display: inline-grid;
     }
     header {
-      padding-inline: 12px;
+      padding: calc(10px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 10px calc(12px + env(safe-area-inset-left));
     }
   }
   .panel-btn {

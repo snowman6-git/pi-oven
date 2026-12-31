@@ -93,13 +93,18 @@
     untrack(() => void load());
   });
   // pi works in this folder: keep up while it does, and look once more when it stops.
+  let prevRunning = untrack(() => chat.running);
   $effect(() => {
-    if (!chat.running) return;
-    const t = setInterval(() => void load(), 4000);
-    return () => clearInterval(t);
-  });
-  $effect(() => {
-    if (!chat.running) untrack(() => void load());
+    const r = chat.running;
+    if (r) {
+      prevRunning = true;
+      const t = setInterval(() => void load(), 4000);
+      return () => clearInterval(t);
+    }
+    if (prevRunning) {
+      prevRunning = false;
+      untrack(() => void load());
+    }
   });
 
   const dir = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/', p.length - 2) + 1) : '');
@@ -117,7 +122,7 @@
     <p class="note">{t('git.notRepo')}</p>
   {:else if git}
     <div class="bar">
-      <p class="branch">{#if git.branch}<code class="mono">{git.branch}</code>{/if}</p>
+      <p class="branch">{#if git.branch}<code class="mono" data-priv="paths">{git.branch}</code>{/if}</p>
       <div class="acts">
         <button class="icon-btn sm" type="button" title={S.refresh} aria-label={S.refresh} disabled={loading} onclick={load}><Icon name="refresh" size={15} /></button>
       </div>
@@ -159,7 +164,7 @@
     {/if}
 
     <form class="commit" onsubmit={(e) => { e.preventDefault(); void commit(); }}>
-      <textarea class="field" rows="3" placeholder={t('git.message')} aria-label={t('git.message')} bind:value={message}
+      <textarea class="field" data-priv="chat" rows="3" placeholder={t('git.message')} aria-label={t('git.message')} bind:value={message}
         onkeydown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); void commit(); } }}></textarea>
       <button class="btn primary" type="submit" disabled={busy || !message.trim() || staged.length === 0}
         title={staged.length === 0 ? t('git.checkFirst') : 'Ctrl+Enter'}>
@@ -183,7 +188,7 @@
       <h4>{t('git.recent')}</h4>
       <ul class="log">
         {#each git.commits as c (c.hash)}
-          <li><code class="mono">{c.hash}</code><span class="subj" title={c.subject}>{c.subject}</span><small>{relativeTime(c.when * 1000)}</small></li>
+          <li><code class="mono">{c.hash}</code><span class="subj" data-priv="chat" title={showcase.tip('chat', c.subject)}>{showcase.text(c.subject)}</span><small>{relativeTime(c.when * 1000)}</small></li>
         {/each}
       </ul>
     {/if}

@@ -141,6 +141,7 @@ export function applyDetails(run: Run, d: any, final: boolean, isError: boolean,
   if (d?.background === true || typeof d?.asyncDir === 'string') next.background = true;
   if (!final) return next;
   if (isError) {
+    next.background = false;
     next.state = 'failed';
     next.endedAt = now;
   } else if (next.asyncDir) {

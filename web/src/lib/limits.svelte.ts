@@ -18,27 +18,42 @@ class Limits {
     if (this.swap?.provider === provider && this.swap.who === who && now - this.#swappedAt < 5000) return;
     this.#swappedAt = now;
     this.swap = { n: (this.swap?.n ?? 0) + 1, provider, who };
-    void this.refresh(true);
+    void this.refresh(true, true);
   }
   /** Ticks so countdowns and resets move on their own. */
   now = $state(Date.now());
   #started = false;
   #busy = false;
+  #ready: () => boolean = () => true;
+
+  /** Called by App so visibility/interval polls skip when logged out or server is down. */
+  setReadyCheck(fn: () => boolean) {
+    this.#ready = fn;
+  }
 
   /** Called by whatever shows the limits: starts the clock and the first fetch once. */
   ensure() {
     if (this.#started) return;
     this.#started = true;
-    void this.refresh(true);
+    if (this.#ready()) void this.refresh(true);
     setInterval(() => (this.now = Date.now()), 30_000);
     // the server asks the providers itself every 5 minutes (and right after a reset), page or not: while in view this
     // only reads what it has. Coming back, opening the cards or picking a model still asks at once
     setInterval(() => {
-      if (document.visibilityState === 'visible') void this.refresh(false);
+      if (document.visibilityState === 'visible' && this.#ready()) void this.refresh(false);
     }, 5 * 60_000);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') void this.refresh(true);
+      if (document.visibilityState === 'visible' && this.#ready()) void this.refresh(true);
     });
+  }
+
+  /** Called when the limits cards mount: starts polling once, and only asks the server again when empty or stale (> 60s). */
+  view() {
+    const first = !this.#started;
+    this.ensure();
+    if (!first && this.#ready() && (Object.keys(this.items).length === 0 || Date.now() - this.#lastAsk >= 60_000)) {
+      void this.refresh(true);
+    }
   }
 
   #lastAsk = 0;

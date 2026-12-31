@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { popovers } from './lib/popover.svelte';
+  import { overlays } from './lib/overlays.svelte';
+  import { isExternalNav } from './lib/phonelinks';
   import { t } from './lib/i18n.svelte';
   import { onMount } from 'svelte';
   import { app } from './lib/app.svelte';
@@ -32,7 +33,11 @@
   let mainW = $state(1000);
   const canSplit = $derived(mainW >= 860);
   // a flight to a bubble in the conversation only makes sense while the conversation can be seen
-  $effect(() => { if (chat) chat.chatVisible = (chat.editors.split && chat.editors.docs.length > 0 && mainW >= 860) || chat.editors.active === null; });
+  $effect(() => {
+    if (!chat) return;
+    const fullFile = chat.editors.full && chat.editors.active !== null;
+    chat.chatVisible = !fullFile && ((chat.editors.split && chat.editors.docs.length > 0 && mainW >= 860) || chat.editors.active === null);
+  });
   const splitOn = $derived(!!chat && chat.editors.split && chat.editors.docs.length > 0 && canSplit);
 
   function gripSplit(e: PointerEvent, chat: NonNullable<typeof app.current>) {
@@ -106,58 +111,50 @@
     return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
   };
 
-  // One history entry per open surface: the phone's back button is the webview's history.back(), and without this
-  // it would leave for the launcher with the dialog still open. Closing by other means (Escape, backdrop, button)
-  // consumes the entry so a plain back does not leave the page. A server-apply reload can leave one stale entry
-  // (settings open when the page reloads): it costs one extra back press.
-  let overlayDepth = 0;
-  let popping = false;
-  /** Back steps this page took itself (to drop the entry of something closed another way). Their popstate is not the
-      person pressing back, so it must not close whatever is still open underneath (the list behind a menu, say). */
-  let selfBack = 0;
-  const overlayCount = () => {
-    const c = app.current;
-    return [
-      !!c?.bgOpen, !!c?.dialogs.length, app.folderPicker, app.settingsOpen, !!app.treeTarget, !!app.viewer, !!app.dialog, menu.open,
-      app.narrow && app.sidebarOpen, app.narrow && app.inspectorDrawer,
-    ].filter(Boolean).length + popovers.count;
-  };
+  // Explicit LIFO overlay stack: each open drawer, modal, menu, fullscreen file or popover registers its own entry and
+  // close handler so hardware Back always dismisses the topmost surface cleanly without double-popping out of the app.
   $effect(() => {
-    const n = overlayCount();
-    if (n > overlayDepth) {
-      for (let i = overlayDepth; i < n; i++) history.pushState(null, '');
-    } else if (n < overlayDepth && !popping) {
-      selfBack++;
-      history.go(n - overlayDepth); // one popstate, however many closed at once
-    }
-    overlayDepth = n;
+    if (!app.wide && app.sidebarOpen) return overlays.track('sidebar', () => (app.sidebarOpen = false));
   });
-  function onPopState() {
-    if (selfBack > 0) {
-      selfBack--;
-      return;
-    }
-    popping = true;
-    const open = document.querySelectorAll('dialog[open]');
-    if (open.length) {
-      const d = open[open.length - 1] as HTMLDialogElement;
-      const cancel = new Event('cancel', { cancelable: true });
-      d.dispatchEvent(cancel);
-      if (!cancel.defaultPrevented) d.close();
-    } else if (menu.open) {
-      menu.hide();
-    } else if (popovers.closeTop()) {
-      // the newest popover closed
-    } else if (app.narrow && app.sidebarOpen) {
-      app.sidebarOpen = false;
-    } else if (app.narrow && app.inspectorDrawer) {
-      app.inspectorDrawer = false;
-    }
-    queueMicrotask(() => (popping = false));
-  }
+  $effect(() => {
+    if (app.narrow && app.inspectorDrawer) return overlays.track('inspector', () => (app.inspectorDrawer = false));
+  });
+  $effect(() => {
+    const c = app.current;
+    if (c && c.editors.full && c.editors.active !== null) return overlays.track('full-file', () => (c.editors.full = false));
+  });
+  $effect(() => {
+    const c = app.current;
+    if (c?.bgOpen) return overlays.track('bg', () => (c.bgOpen = false));
+  });
+  $effect(() => {
+    const c = app.current;
+    const top = c?.dialogs[0];
+    if (c && top) return overlays.track(`ext-${top.id}`, () => c.respond(top.id, { cancelled: true }));
+  });
+  $effect(() => {
+    if (app.folderPicker) return overlays.track('folder', () => { app.folderPicker = false; app.moveTarget = null; });
+  });
+  $effect(() => {
+    if (app.settingsOpen) return overlays.track('settings', () => (app.settingsOpen = false));
+  });
+  $effect(() => {
+    if (app.treeTarget) return overlays.track('tree', () => (app.treeTarget = null));
+  });
+  $effect(() => {
+    if (app.viewer) return overlays.track('viewer', () => (app.viewer = null));
+  });
+  $effect(() => {
+    const d = app.dialog;
+    if (d) return overlays.track('confirm', () => d.resolve(false));
+  });
+  $effect(() => {
+    if (menu.open) return overlays.track('menu', () => menu.hide());
+  });
 
-  // Unsaved edits are worth a warning before the tab goes away.
+  // Unsaved edits are worth a warning before the tab goes away (skipped while handing an external link to the mobile shell).
   function beforeUnload(e: BeforeUnloadEvent) {
+    if (isExternalNav()) return;
     if (app.chats.some((c) => c.editors.dirtyCount > 0)) e.preventDefault();
   }
 
@@ -210,7 +207,7 @@
   });
 </script>
 
-<svelte:window onbeforeunload={beforeUnload} onpointerdowncapture={backdropDown} onclick={backdropClick} onpopstate={onPopState} />
+<svelte:window onbeforeunload={beforeUnload} onpointerdowncapture={backdropDown} onclick={backdropClick} onpopstate={overlays.handlePopState} />
 
 {#if app.status === 'auth'}
   <TokenGate />
@@ -341,14 +338,18 @@
     bottom: 0;
     width: 7px;
     cursor: col-resize;
-    z-index: 5;
+    z-index: var(--z-grip);
     touch-action: none;
   }
-  .grip:hover,
   .grip:focus-visible,
   .grip:active {
-    background: linear-gradient(to right, transparent 2px, var(--heat) 2px, var(--heat) 4px, transparent 4px);
+    background: linear-gradient(to right, transparent 2px, var(--accent) 2px, var(--accent) 4px, transparent 4px);
     outline: none;
+  }
+  @media (hover: hover) {
+    .grip:hover {
+      background: linear-gradient(to right, transparent 2px, var(--accent) 2px, var(--accent) 4px, transparent 4px);
+    }
   }
   .main {
     position: relative;
@@ -373,7 +374,7 @@
   .g-chat.behind { visibility: hidden; pointer-events: none; }
   /* a file filling the conversation area: over the message box, and over the conversation beside it when split */
   .main.full-file .g-bottom { display: none; }
-  .main.full-file .g-pane { grid-row: 3 / 5; grid-column: 1 / -1; z-index: 2; }
+  .main.full-file .g-pane { grid-row: 3 / 5; grid-column: 1 / -1; z-index: var(--z-sticky); }
   .main.full-file .g-tabs { grid-column: 1 / -1; }
   .main.full-file .g-chat { visibility: hidden; pointer-events: none; }
   .main.full-file .g-grip { display: none; }
@@ -393,26 +394,22 @@
     border-right: 1px solid var(--rule);
     background: var(--paper-sunk);
   }
-  .g-grip:hover,
   .g-grip:focus-visible,
   .g-grip:active {
     background: color-mix(in srgb, var(--accent) 35%, var(--paper-sunk));
     outline: none;
+  }
+  @media (hover: hover) {
+    .g-grip:hover {
+      background: color-mix(in srgb, var(--accent) 35%, var(--paper-sunk));
+    }
   }
   .dropzone {
     grid-row: 3;
     grid-column: 1 / -1;
     margin: 8px;
     position: relative;
-  }
-  .main.split .dropzone { grid-row: 3 / 5; grid-column: 3; }
-  @media (max-width: 720px) {
-    /* a file is open on a phone: the message box shrinks to one line until it is used */
-    .g-bottom.compact :global(.meta) { display: none; }
-    .g-bottom.compact:focus-within :global(.meta) { display: flex; }
-  }
-  .dropzone {
-    z-index: 20;
+    z-index: var(--z-sheet);
     display: grid;
     place-content: center;
     border: 2px dashed var(--accent);
@@ -421,6 +418,12 @@
     color: var(--accent);
     font-weight: 650;
     pointer-events: none;
+  }
+  .main.split .dropzone { grid-row: 3 / 5; grid-column: 3; }
+  @media (max-width: 720px) {
+    /* a file is open on a phone: the message box shrinks to one line until it is used */
+    .g-bottom.compact :global(.meta) { display: none; }
+    .g-bottom.compact:focus-within :global(.meta) { display: flex; }
   }
   .bare {
     padding: 10px 12px;
@@ -463,7 +466,7 @@
     left: 50%;
     top: calc(72px + env(safe-area-inset-top));
     translate: -50% 0;
-    z-index: 120;
+    z-index: var(--z-flash);
     padding: 8px 16px;
     border-radius: 999px;
     border: 1px solid var(--rule);
@@ -485,7 +488,7 @@
     left: 50%;
     top: 12px;
     translate: -50% 0;
-    z-index: 40;
+    z-index: calc(var(--z-drawer) + 8);
     display: flex;
     gap: 8px;
     align-items: center;
@@ -516,7 +519,7 @@
     top: 0;
     bottom: 0;
     width: min(320px, 88vw);
-    z-index: 32;
+    z-index: var(--z-drawer);
     box-shadow: var(--shadow);
   }
   .insp.drawer.wide {
@@ -532,7 +535,7 @@
     display: block;
     position: fixed;
     inset: 0;
-    z-index: 31;
+    z-index: calc(var(--z-drawer) - 1);
     background: var(--scrim);
   }
   @media (max-width: 1100px) {
@@ -549,7 +552,7 @@
       position: fixed;
       inset: 0 auto 0 0;
       width: 100%;
-      z-index: 33;
+      z-index: calc(var(--z-drawer) + 1);
       transform: translateX(-102%);
       visibility: hidden;
       transition: transform 0.2s ease-out, visibility 0s 0.2s;

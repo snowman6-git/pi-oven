@@ -1,7 +1,7 @@
 // Interface language: lookup and formatting. Plain TypeScript so the pure modules (and their tests) can use it; the
 // app side (`i18n.svelte.ts`) finds the language files, keeps the chosen language reactive and registers both here.
 // Without that (tests) the text is Korean, the source language.
-import ko from '../locales/ko.json';
+import ko from '../locales/ko.json' with { type: 'json' };
 
 /** A value with forms by count, chosen with `Intl.PluralRules`: `{ "one": "1 file", "other": "{n} files" }`. */
 type Plural = { other: string } & Partial<Record<'zero' | 'one' | 'two' | 'few' | 'many', string>>;

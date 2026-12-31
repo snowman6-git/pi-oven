@@ -186,8 +186,6 @@
   .meta {
     max-width: calc(var(--measure) + 74px);
     margin-inline: auto;
-  }
-  .meta {
     display: flex;
     align-items: center;
     gap: 2px;
@@ -226,10 +224,18 @@
     padding: 0 6px;
   }
   /* the model's name gives way when the row is short (a phone): the other chips keep their size */
-  .pop.shrink,
-  .pop.shrink > .chip {
+  .pop.shrink {
     min-width: 0;
     flex-shrink: 1;
+  }
+  .pop.shrink > .chip {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    flex-shrink: 1;
+  }
+  .chip > :global(svg) {
+    flex-shrink: 0;
   }
   .mname {
     min-width: 0;

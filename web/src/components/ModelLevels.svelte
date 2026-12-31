@@ -26,9 +26,10 @@
   const cur = $derived(chat?.state?.model);
 
   type Group = { provider: string; models: ModelInfo[] };
+  const allModels = $derived(chat?.models.length ? chat.models : app.allModels);
   const groups = $derived.by<Group[]>(() => {
     const by = new Map<string, ModelInfo[]>();
-    for (const m of chat?.models ?? []) (by.get(m.provider) ?? by.set(m.provider, []).get(m.provider)!).push(m);
+    for (const m of allModels) (by.get(m.provider) ?? by.set(m.provider, []).get(m.provider)!).push(m);
     return [...by].map(([provider, models]) => ({ provider, models }));
   });
 
@@ -65,9 +66,13 @@
       the browser flips the box itself when it is clicked and a value that did not change would not be put back. */
   function provSwitch(node: HTMLInputElement, st: { on: boolean; half: boolean }) {
     const set = (v: { on: boolean; half: boolean }) => { node.checked = v.on; node.indeterminate = v.half; };
+    const onChange = () => queueMicrotask(() => set(st));
     set(st);
-    node.addEventListener('change', () => queueMicrotask(() => set(st)));
-    return { update: (v: { on: boolean; half: boolean }) => { st = v; set(v); } };
+    node.addEventListener('change', onChange);
+    return {
+      update: (v: { on: boolean; half: boolean }) => { st = v; set(v); },
+      destroy: () => node.removeEventListener('change', onChange),
+    };
   }
 </script>
 
@@ -100,7 +105,7 @@
   </li>
 {/snippet}
 
-{#if !chat}
+{#if !allModels.length}
   <p class="note">{t('settings.models.levelsNoChat')}</p>
 {:else if failed}
   <p class="note err">{t('settings.models.levelsFailed')}</p>

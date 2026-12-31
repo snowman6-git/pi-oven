@@ -5,6 +5,7 @@
 import { sessionChanges, type FileChange } from './changes';
 import { draftsOf, inFolder, type Draft } from './composing';
 import { isLiveIgnored } from './settings.svelte';
+import { TimerBag } from './timers';
 import type { Item, ToolBlock } from './transcript';
 
 export interface LiveHost {
@@ -53,7 +54,9 @@ export class Live {
 
   #count = 0;
   #toolAt = new Map<string, number>();
+  #timers = new TimerBag();
   #failTimer: ReturnType<typeof setTimeout> | undefined;
+  #freshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(private host: LiveHost) {}
 
@@ -145,7 +148,18 @@ export class Live {
   }
 
   clearMarks() {
-    this.marks = {};
+    if (Object.keys(this.marks).length) this.marks = {};
+  }
+
+  #scheduleFreshClear(key: string) {
+    this.#timers.clear(this.#freshTimers.get(key));
+    const id = this.#timers.timeout(() => {
+      this.#freshTimers.delete(key);
+      if (!(key in this.fresh)) return;
+      const { [key]: _, ...rest } = this.fresh;
+      this.fresh = rest;
+    }, FRESH_MS);
+    if (id !== undefined) this.#freshTimers.set(key, id);
   }
 
   #mark(key: string, k: Mark) {
@@ -153,7 +167,7 @@ export class Live {
     // a file that is new stays new however often it changes, until it is looked at
     this.marks = { ...this.marks, [key]: this.marks[key] === 'new' ? 'new' : k };
     this.fresh = { ...this.fresh, [key]: true };
-    setTimeout(() => { const { [key]: _, ...rest } = this.fresh; this.fresh = rest; }, FRESH_MS);
+    this.#scheduleFreshClear(key);
   }
 
   // ── what pi says ───────────────────────────────────────────────────────────
@@ -168,9 +182,9 @@ export class Live {
       return;
     }
     if (b.status === 'error') {
-      clearTimeout(this.#failTimer);
+      this.#timers.clear(this.#failTimer);
       this.failed = { key, draft, text: b.output.trim().split('\n')[0].slice(0, 200), declined };
-      this.#failTimer = setTimeout(() => (this.failed = null), FAILED_MS);
+      this.#failTimer = this.#timers.timeout(() => (this.failed = null), FAILED_MS);
       return;
     }
     this.failed = null;
@@ -193,25 +207,50 @@ export class Live {
     this.host.reread(more ? null : files.map((f) => f.p));
     const now = Date.now();
     const list = files.filter((f) => !f.dir && !this.host.savedHere(f.p) && !isLiveIgnored(f.p));
+    if (!list.length) return;
     const follow = this.host.running() && list.length <= MANY && !more;
+    const changes = this.changes;
+    const currentDrafts = this.drafts;
+    let nextMarks: Record<string, Mark> | null = null;
+    let nextMade: Record<string, true> | null = null;
+    let nextFresh: Record<string, true> | null = null;
+    let nextDisk: Record<string, { k: Mark; n: number; at: number }> | null = null;
+    let nextOrder: Record<string, number> | null = null;
+    const marks = () => (nextMarks ??= { ...this.marks });
+    const made = () => (nextMade ??= { ...this.made });
+    const fresh = () => (nextFresh ??= { ...this.fresh });
+    const disk = () => (nextDisk ??= { ...this.disk });
+    const order = () => (nextOrder ??= { ...this.order });
+
     for (const f of list) {
       if (f.k === 'gone') {
-        this.seen(f.p);
-        if (f.p in this.disk) { const { [f.p]: _, ...rest } = this.disk; this.disk = rest; }
-        if (f.p in this.order && !this.changes.has(f.p)) { const { [f.p]: _, ...rest } = this.order; this.order = rest; }
+        if ((nextMarks ?? this.marks)[f.p]) delete marks()[f.p];
+        if (f.p in (nextDisk ?? this.disk)) delete disk()[f.p];
+        if (f.p in (nextOrder ?? this.order) && !changes.has(f.p)) delete order()[f.p];
         continue;
       }
-      this.#mark(f.p, f.k);
+      if (f.k === 'new') made()[f.p] = true;
+      const prevMark = (nextMarks ?? this.marks)[f.p];
+      const effMark: Mark = prevMark === 'new' ? 'new' : f.k;
+      marks()[f.p] = effMark;
+      fresh()[f.p] = true;
+      this.#scheduleFreshClear(f.p);
       // pi's own write: it is told of by pi, with its diff
-      const own = now - (this.#toolAt.get(f.p) ?? 0) < 3000 || this.drafts.some((d) => d.key === f.p && !d.draft.shell);
+      const own = now - (this.#toolAt.get(f.p) ?? 0) < 3000 || currentDrafts.some((d) => d.key === f.p && !d.draft.shell);
       if (own) continue;
-      this.disk = { ...this.disk, [f.p]: { k: this.marks[f.p] ?? f.k, n: (this.disk[f.p]?.n ?? 0) + 1, at: now } };
-      this.order = { ...this.order, [f.p]: ++this.#count };
+      const prevDisk = (nextDisk ?? this.disk)[f.p];
+      disk()[f.p] = { k: effMark, n: (prevDisk?.n ?? 0) + 1, at: now };
+      order()[f.p] = ++this.#count;
       if (follow) {
         this.aim = f.p;
         this.failed = null;
       }
     }
+    if (nextMade) this.made = nextMade;
+    if (nextMarks) this.marks = nextMarks;
+    if (nextFresh) this.fresh = nextFresh;
+    if (nextDisk) this.disk = nextDisk;
+    if (nextOrder) this.order = nextOrder;
   }
 
   /** Connected again: what changed meanwhile was not told. */
@@ -221,6 +260,7 @@ export class Live {
   }
 
   dispose() {
-    clearTimeout(this.#failTimer);
+    this.#freshTimers.clear();
+    this.#timers.dispose();
   }
 }

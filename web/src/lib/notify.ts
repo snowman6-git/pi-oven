@@ -13,7 +13,9 @@ export function setNotifyEnabled(on: boolean) {
 
 /** Call from a click handler: browsers only grant permission on a user gesture. */
 export function askPermission() {
-  if (typeof Notification !== 'undefined' && Notification.permission === 'default') void Notification.requestPermission();
+  try {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') void Notification.requestPermission();
+  } catch { /* unsupported (e.g. Android WebView) */ }
 }
 
 let audio: AudioContext | undefined;
@@ -77,8 +79,10 @@ export function beep(kind: Beep, step = 0) {
 export function alertPerson(kind: 'done' | 'ask', title: string, onClick: () => void) {
   if (!notifyEnabled()) return;
   tone(kind);
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    const n = new Notification(kind === 'ask' ? t('notify.ask') : t('notify.done'), { body: title, tag: 'pi-oven-' + kind });
-    n.onclick = () => { window.focus(); onClick(); n.close(); };
-  }
+  try {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const n = new Notification(kind === 'ask' ? t('notify.ask') : t('notify.done'), { body: title, tag: 'pi-oven-' + kind });
+      n.onclick = () => { window.focus(); onClick(); n.close(); };
+    }
+  } catch { /* unsupported constructor on Android WebView / mobile Chrome */ }
 }

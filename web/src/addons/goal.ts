@@ -28,7 +28,6 @@ export interface GoalState {
 export const COMMAND = 'goal';
 export const STATUS_KEY = 'goal';
 export const STATE_ENTRY = 'goal-state';
-export const TOOLS = new Set(['goal_complete', 'goal_blocked', 'goal_wait']);
 
 const STATUSES = new Set<GoalStatus>(['active', 'paused', 'blocked', 'usage_limited', 'budget_limited', 'complete']);
 

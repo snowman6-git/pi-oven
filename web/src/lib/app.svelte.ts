@@ -1,23 +1,19 @@
-import { api, auth, AuthError, forget, type Branched, type ModelPrefs, type OvenStatus, type UpdateOffer, type UpdateTarget } from './api';
+import { api, auth, AuthError, setAuthHandler, type Branched, type ModelPrefs, type OvenStatus, type UpdateTarget } from './api';
 import { Chat } from './chat.svelte';
+import { EventsHub } from './events';
+import { LayoutState, type InspectorTab, type Theme } from './layout.svelte';
 import { limits } from './limits.svelte';
+import { overlays } from './overlays.svelte';
+import { serverUrl } from './settings.svelte';
 import { copyText } from './clipboard';
 import { alertPerson, notifyEnabled, setNotifyEnabled } from './notify';
 import { showcase } from './showcase.svelte';
-import type { RuntimeInfo, SessionSummary } from './protocol';
+import { UpdatesController } from './updates.svelte';
+import type { ModelInfo, RuntimeInfo, SessionSummary } from './protocol';
 import { t } from './i18n';
 import { S } from './strings';
-import { sseParser } from './sse';
 
-type Theme = 'auto' | 'light' | 'dark';
-export type InspectorTab = 'info' | 'files' | 'git' | 'point';
-
-function load<T>(key: string, fallback: T): T {
-  try { const v = localStorage.getItem(key); return v == null ? fallback : (JSON.parse(v) as T); } catch { return fallback; }
-}
-function save(key: string, v: unknown) {
-  try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* private mode */ }
-}
+export type { InspectorTab };
 
 class App {
   status = $state<'booting' | 'auth' | 'down' | 'ready'>('booting');
@@ -25,10 +21,8 @@ class App {
   bootError = $state('');
   home = $state('');
   sessions = $state<SessionSummary[]>([]);
-  /** Bumped when the server says these changed (another page, another device, or the server itself): what shows them
-      reads them again. */
+  /** Bumped when the server says these changed (another page, another device, or the server itself). */
   rev = $state({ accounts: 0, settings: 0, auth: 0 });
-
   /** Session files pinned to the Open tab (kept by the server, so every device has the same), oldest pin first. */
   pinned = $state<string[]>([]);
   /** Models left out of the model menu and each model's starting level (Settings → Models). */
@@ -40,48 +34,117 @@ class App {
   /** Set while the folder picker chooses where a session goes, instead of where a new one starts. */
   moveTarget = $state<SessionSummary | null>(null);
   flashText = $state<string | null>(null);
-  /** A question that needs a yes/no (replaces the browser's confirm()). */
   /** Pictures from the conversation, shown large. */
   viewer = $state.raw<{ images: { mimeType: string; data: string }[]; start: number } | null>(null);
-  view(images: { mimeType: string; data: string }[], start = 0) {
-    if (images.length) this.viewer = { images, start };
-  }
+  /** A question that needs a yes/no (replaces the browser's confirm()). */
   dialog = $state<{ title: string; body?: string; items?: string[]; confirm: string; danger?: boolean; resolve: (ok: boolean) => void } | null>(null);
   /** Multi-select mode in the session list. */
   selecting = $state(false);
   picked = $state<string[]>([]);
-  #flashTimer: ReturnType<typeof setTimeout> | undefined;
   settingsOpen = $state(false);
   /** The tab the settings should open on, when something opens them for a reason (the showcase badge, the Pin tab). */
   settingsTab = $state<string | null>(null);
+  /** The session whose branches are being looked at; works for sessions that are not open. */
+  treeTarget = $state<{ path: string; cwd: string; title: string } | null>(null);
+  notifyOn = $state(notifyEnabled());
+
+  #layout = new LayoutState(() => this.stopSelect());
+  #updates = new UpdatesController({
+    isReady: () => this.status === 'ready',
+    ask: (opts) => this.ask(opts),
+  });
+  #flashTimer: ReturnType<typeof setTimeout> | undefined;
+  #syncTimer: ReturnType<typeof setTimeout> | undefined;
+  #sessionsTimer: ReturnType<typeof setTimeout> | undefined;
+  #followTimers = new Map<Chat, ReturnType<typeof setTimeout>>();
+  #bootedServer: string | null = null;
+  #authRequired = true;
+  #moving = false;
+  #lastAuth: 'wrong' | 'locked' = 'wrong';
+  /** Runtimes this page closed: a list read before the server dropped them must not bring them back. */
+  #closed = new Set<string>();
+  #reopening = new WeakSet<Chat>();
+
+  // ── layout & theme surface (delegated to LayoutState) ────────────────────
+  get narrow() { return this.#layout.narrow; }
+  set narrow(v: boolean) { this.#layout.narrow = v; }
+  get inspectorDrawer() { return this.#layout.inspectorDrawer; }
+  set inspectorDrawer(v: boolean) { this.#layout.inspectorDrawer = v; }
+  get inspectorTab() { return this.#layout.inspectorTab; }
+  set inspectorTab(v: InspectorTab) { this.#layout.inspectorTab = v; }
+  get inspectorW() { return this.#layout.inspectorW; }
+  set inspectorW(v: number) { this.#layout.inspectorW = v; }
+  get sidebarFolded() { return this.#layout.sidebarFolded; }
+  set sidebarFolded(v: boolean) { this.#layout.sidebarFolded = v; }
+  get wide() { return this.#layout.wide; }
+  set wide(v: boolean) { this.#layout.wide = v; }
+  get foldAnim() { return this.#layout.foldAnim; }
+  set foldAnim(v: boolean) { this.#layout.foldAnim = v; }
+  get sidebarOpen() { return this.#layout.sidebarOpen; }
+  set sidebarOpen(v: boolean) { this.#layout.sidebarOpen = v; }
+  get inspectorOpen() { return this.#layout.inspectorOpen; }
+  set inspectorOpen(v: boolean) { this.#layout.inspectorOpen = v; }
+  get theme() { return this.#layout.theme; }
+  set theme(v: Theme) { this.#layout.theme = v; }
+  get rail() { return this.#layout.rail; }
+  get showInspector() { return this.#layout.showInspector; }
+
+  toggleSidebarFold() { this.#layout.toggleSidebarFold(); }
+  setInspectorTab(tab: InspectorTab) { this.#layout.setInspectorTab(tab); }
+  openInspector(tab: InspectorTab) { this.#layout.openInspector(tab); }
+  setInspectorWidth(w: number, persist = false) { this.#layout.setInspectorWidth(w, persist); }
+  toggleInspector() { this.#layout.toggleInspector(); }
+  watchViewport() { this.#layout.watchViewport(); }
+  setTheme(theme: Theme) { this.#layout.setTheme(theme); }
+  applyTheme() { this.#layout.applyTheme(); }
+
+  // ── update surface (delegated to UpdatesController) ──────────────────────
+  get updates() { return this.#updates.updates; }
+  get oven() { return this.#updates.oven; }
+  set oven(v: OvenStatus | null) { this.#updates.oven = v; }
+  get piDismissed() { return this.#updates.piDismissed; }
+  set piDismissed(v: string | null) { this.#updates.piDismissed = v; }
+  get piOfferKey() { return this.#updates.piOfferKey; }
+  dismissPi() { this.#updates.dismissPi(); }
+  get ovenDismissed() { return this.#updates.ovenDismissed; }
+  set ovenDismissed(v: string | null) { this.#updates.ovenDismissed = v; }
+  dismissOven() { this.#updates.dismissOven(); }
+  get ovenNotice() { return this.#updates.ovenNotice; }
+  get ovenPhase() { return this.#updates.ovenPhase; }
+  set ovenPhase(v: 'idle' | 'applying' | 'restarting' | 'failed') { this.#updates.ovenPhase = v; }
+  get ovenError() { return this.#updates.ovenError; }
+  set ovenError(v: string) { this.#updates.ovenError = v; }
+
+  refreshUpdates() { return this.#updates.refresh(); }
+  ovenUpdate(confirm = true) { return this.#updates.ovenUpdate(confirm); }
+  runUpdate(target: UpdateTarget) { return this.#updates.runUpdate(target); }
+
+  view(images: { mimeType: string; data: string }[], start = 0) {
+    if (images.length) this.viewer = { images, start };
+  }
+
   openSettings(tab?: string) {
     this.settingsTab = tab ?? null;
     this.settingsOpen = true;
   }
-  /** The dialog for adding models and their endpoints. */
-  /** The session whose branches are being looked at; works for sessions that are not open. */
-  treeTarget = $state<{ path: string; cwd: string; title: string } | null>(null);
-  /** Phones and small tablets: panels are drawers instead of columns. */
-  narrow = $state(false);
-  inspectorDrawer = $state(false);
-  // (the diff tab is part of the file tab now)
-  inspectorTab = $state<InspectorTab>(((t: string) => (t === 'diff' ? 'files' : t) as InspectorTab)(load<string>('pi-oven.inspector-tab', 'info')));
-  inspectorW = $state(Math.min(760, Math.max(280, load('pi-oven.inspector-w', 340))));
-  /** The session list folded to a strip of icons. */
-  sidebarFolded = $state(load('pi-oven.sidebar-folded', false));
-  /** Wider than the width where the list becomes a drawer. */
-  wide = $state(true);
-  foldAnim = $state(false);
-
-  sidebarOpen = $state(false);
-  inspectorOpen = $state(load('pi-oven.inspector', true));
-  notifyOn = $state(notifyEnabled());
-  theme = $state<Theme>(load('pi-oven.theme', 'dark'));
-  /** Updates for pi and its packages (pi-updater's prompt, answered by the server), shown in the session list. */
-  updates = $state<{ offer: UpdateOffer | null; running: boolean; result: { ok: boolean; output: string } | null }>({ offer: null, running: false, result: null });
 
   get current(): Chat | undefined {
     return this.chats.find((c) => c.runtime.id === this.currentId);
+  }
+
+  /** Deduplicated union of models reported by open sessions (shared by Settings → Models & Accounts). */
+  get allModels(): ModelInfo[] {
+    const cur = this.current;
+    const sources = cur ? [cur, ...this.chats.filter((c) => c !== cur)] : this.chats;
+    const seen = new Set<string>();
+    const out: ModelInfo[] = [];
+    for (const c of sources) {
+      for (const m of c.models) {
+        const k = `${m.provider}/${m.id}`;
+        if (!seen.has(k)) { seen.add(k); out.push(m); }
+      }
+    }
+    return out;
   }
 
   /** Chat that has this session file open, if any. */
@@ -93,8 +156,21 @@ class App {
     this.watchViewport();
     auth.captureFromHash();
     this.applyTheme();
+    const targetServer = serverUrl.value;
+    // Switching servers disposes all sessions attached to the previous server cleanly.
+    if (this.#bootedServer !== null && this.#bootedServer !== targetServer) {
+      this.#stopEvents();
+      this.#clearFollowTimers();
+      for (const c of this.chats) c.dispose();
+      this.chats = [];
+      this.sessions = [];
+      this.currentId = null;
+      this.#closed.clear();
+    }
+    this.#bootedServer = targetServer;
+    let runtimes: RuntimeInfo[];
     try {
-      // the printed address's secret is traded for a session only when none is saved (or the saved one is refused)
+      // The printed address's secret is traded for a session only when none is saved (or the saved one is refused).
       const secret = auth.pending;
       auth.pending = null;
       if (secret && !auth.token) await api.login(secret);
@@ -104,36 +180,23 @@ class App {
         return api.info();
       });
       this.home = info.home;
+      this.#authRequired = info.authRequired !== false;
+      [runtimes] = await Promise.all([api.runtimes(), this.refreshSessions()]);
       this.bootError = '';
       this.error = null;
       this.status = 'ready';
-    } catch (e) {
-      this.status = e instanceof AuthError ? 'auth' : 'down';
-      this.bootError = e instanceof AuthError ? '' : e instanceof Error ? e.message : String(e); // shown on the down screen: what exactly failed
-      if (e instanceof AuthError) this.#lastAuth = e.why;
-      return;
-    }
-    void api.modelPrefs().then((p) => (this.modelPrefs = p)).catch(() => {});
-    let runtimes: RuntimeInfo[];
-    try {
-      [runtimes] = await Promise.all([api.runtimes(), this.refreshSessions()]);
     } catch (e) {
       this.status = e instanceof AuthError ? 'auth' : 'down';
       this.bootError = e instanceof AuthError ? '' : e instanceof Error ? e.message : String(e);
       if (e instanceof AuthError) this.#lastAuth = e.why;
       return;
     }
+    void api.modelPrefs().then((p) => (this.modelPrefs = p)).catch(() => {});
     for (const r of runtimes) this.#attach(r);
     for (const c of this.chats) c.conn.afterLogin();
     this.#listen();
     void this.refreshUpdates();
-    if (!this.#watchingUpdates) {
-      // another device's new session may have brought news; look again when this page comes back
-      this.#watchingUpdates = true;
-      document.addEventListener('visibilitychange', () => { if (!document.hidden && this.status === 'ready') void this.refreshUpdates(); });
-      // the server looks for a new pi-oven build on its own; pick up what it found now and then
-      setInterval(() => { if (!document.hidden && this.status === 'ready') void this.refreshUpdates(); }, 15 * 60_000);
-    }
+    this.#updates.watch();
     const wanted = new URLSearchParams(location.search).get('r');
     this.select(this.chats.find((c) => c.runtime.id === wanted)?.runtime.id ?? this.chats[0]?.runtime.id ?? null);
   }
@@ -157,7 +220,7 @@ class App {
   }
 
   async refreshSessions() {
-    void api.pins().then((p) => (this.pinned = p), () => {}); // pins changed on another device come with the list
+    void api.pins().then((p) => (this.pinned = p), () => {});
     try { this.sessions = await api.sessions(); } catch (e) { this.#fail(e); }
   }
 
@@ -165,14 +228,14 @@ class App {
     try { this.pinned = await api.setPin(path, !this.pinned.includes(path)); } catch { this.flash(t('sidebar.pinFailed')); }
   }
 
-  /** `chat`'s place in the list goes to the runtime `rt` (pi started again). The list may have it already: the server's
-      change event can come before the answer that started it. */
+  /** `chat`'s place in the list goes to the runtime `rt` (pi started again). */
   #replace(chat: Chat, rt: RuntimeInfo): Chat {
+    this.#cancelFollow(chat);
     const draftText = chat.draftText;
     const draftImages = chat.draftImages;
     const gitCommitMsg = chat.gitCommitMsg;
     chat.dispose();
-    const next = this.chats.find((c) => c.runtime.id === rt.id) ?? new Chat(rt, this.#host());
+    const next = this.chats.find((c) => c.runtime.id === rt.id) ?? new Chat(rt, this.#host(rt.id));
     if (!next.draftText && draftText) next.draftText = draftText;
     if (!next.draftImages.length && draftImages.length) next.draftImages = draftImages;
     if (!next.gitCommitMsg && gitCommitMsg) next.gitCommitMsg = gitCommitMsg;
@@ -183,103 +246,39 @@ class App {
     return next;
   }
 
-  /** The open list as the server has it: runtimes opened on another device come in (not selected), ones closed there
-      (or whose pi is gone) go, except the one on screen, which keeps its "pi has exited" and reopen button. */
-  #syncTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Sync open runtimes against the server: attach ones opened elsewhere, drop ones closed elsewhere (except active or dirty). */
   #syncRuntimesSoon() {
     clearTimeout(this.#syncTimer);
-    // a little later: this page's own open/restart answers land first and place their chat themselves
     this.#syncTimer = setTimeout(async () => {
       const list = await api.runtimes().catch(() => null);
       if (!list || this.status !== 'ready') return;
       for (const r of list) if (!this.#closed.has(r.id)) this.#attach(r);
-      // (a file being edited in it is not thrown away: that one stays too)
       const gone = this.chats.filter((c) => c.runtime.id !== this.currentId && c.editors.dirtyCount === 0 && !list.some((r) => r.id === c.runtime.id));
       if (gone.length) {
-        for (const c of gone) c.dispose();
+        for (const c of gone) { this.#cancelFollow(c); c.dispose(); }
         this.chats = this.chats.filter((c) => !gone.includes(c));
         void this.refreshSessions();
       }
     }, 600);
   }
-  /** Runtimes this page closed: a list read before the server dropped them must not bring them back. */
-  #closed = new Set<string>();
 
-  // ── the server's change events (`/api/events`) ──────────────────────────
-  #events: AbortController | null = null;
-  #heard = 0;
-  #stopEvents() {
-    this.#events?.abort();
-    this.#events = null;
-  }
-  #listen() {
-    if (this.#events) return;
-    const ctl = new AbortController();
-    this.#events = ctl;
-    this.#heard = Date.now();
-    void this.#stream(ctl);
-  }
-  /** Reads `/api/events` with fetch (a header carries the token) and starts again, after a wait that grows from 1 s to
-      30 s, whenever it ends, until `ctl` is aborted or the server refuses the login. */
-  async #stream(ctl: AbortController) {
-    let first = true;
-    let retry = 0;
-    while (!ctl.signal.aborted) {
-      // one try: given up when the whole stream is, or when it has gone quiet (a link that died without telling)
-      const one = new AbortController();
-      const stop = () => one.abort();
-      ctl.signal.addEventListener('abort', stop);
-      this.#heard = Date.now();
-      const watch = setInterval(() => { if (Date.now() - this.#heard > 40_000) one.abort(); }, 5000);
-      try {
-        const sent = auth.token;
-        const res = await api.eventsStream(one.signal);
-        if (res.status === 401) {
-          forget(sent);
-          if (this.#events === ctl) this.#events = null;
-          this.#lastAuth = 'wrong';
-          this.status = 'auth';
-          return;
-        }
-        if (!res.ok || !res.body) throw new Error(String(res.status));
-        this.#heard = Date.now();
-        retry = 0;
-        // back after a gap: whatever changed meanwhile was not heard
-        if (!first) this.#changed('all');
-        first = false;
-        const feed = sseParser();
-        const dec = new TextDecoder();
-        const reader = res.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          this.#heard = Date.now();
-          for (const data of feed(dec.decode(value, { stream: true }))) {
-            try { this.#changed(JSON.parse(data).type); } catch { /* not ours */ }
-          }
-        }
-      } catch { /* dropped or aborted: look below */ } finally {
-        clearInterval(watch);
-        ctl.signal.removeEventListener('abort', stop);
-      }
-      if (ctl.signal.aborted) return;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => { ctl.signal.removeEventListener('abort', done); resolve(); }, Math.min(30_000, 1000 * 2 ** retry++));
-        const done = () => { clearTimeout(timer); resolve(); };
-        ctl.signal.addEventListener('abort', done, { once: true });
-      });
-    }
-  }
-  /** The server pings every 15 s; a stream silent for longer or after a background sleep may be dead: start a new one. */
-  wakeEvents(_awayMs = 0) {
+  // ── the server's change events (`/api/events`), shared across same-origin tabs ──
+  #eventsHub = new EventsHub({
+    onEvent: (kind) => this.#changed(kind),
+    onAuthLost: () => {
+      this.#lastAuth = 'wrong';
+      this.status = 'auth';
+    },
+  });
+  #stopEvents() { this.#eventsHub.stop(); }
+  #listen() { this.#eventsHub.start(); }
+
+  /** The server pings every 15 s; a stream silent for longer, after sleep, or across a network handoff may be dead. */
+  wakeEvents(awayMs = 0, force = false) {
     if (this.status !== 'ready') return;
-    // Server pings every 15 s: if the stream was heard from within 40 s it is still healthy.
-    if (this.#events && Date.now() - this.#heard < 40_000) return;
-    this.#events?.abort();
-    this.#events = null;
-    this.#listen();
-    this.#changed('all');
+    this.#eventsHub.wake(awayMs, force);
   }
+
   #changed(kind: string) {
     const all = kind === 'all';
     if (all || kind === 'accounts') this.rev.accounts++;
@@ -300,23 +299,31 @@ class App {
   #attach(r: RuntimeInfo): Chat {
     const existing = this.chats.find((c) => c.runtime.id === r.id);
     if (existing) return existing;
-    const chat = new Chat(r, this.#host());
+    const chat = new Chat(r, this.#host(r.id));
     this.chats.push(chat);
     return chat;
   }
 
   /** What a session needs from the app around it. */
-  #host() {
+  #host(runtimeId: string) {
     return {
       changed: () => void this.refreshSessionsSoon(),
       gone: (c: Chat) => void this.reopenChat(c, true),
       exited: (c: Chat) => this.#followRestart(c),
       updates: () => void this.refreshUpdates(),
       notify: (c: Chat, kind: 'done' | 'ask') => this.#attention(c, kind),
-      flash: (t: string) => this.flash(t),
+      flash: (text: string) => this.flash(text),
       ask: (o: Parameters<App['ask']>[0]) => this.ask(o),
-      auth: (why: 'wrong' | 'locked') => { this.#lastAuth = why; this.#stopEvents(); this.status = 'auth'; },
+      auth: (why: 'wrong' | 'locked') => this.handleAuthError(why),
+      authRequired: () => this.#authRequired,
+      isActive: () => this.currentId === runtimeId && this.status === 'ready',
     };
+  }
+
+  handleAuthError(why: 'wrong' | 'locked') {
+    this.#lastAuth = why;
+    this.#stopEvents();
+    if (this.status === 'ready') this.status = 'auth';
   }
 
   ask(opts: { title: string; body?: string; items?: string[]; confirm: string; danger?: boolean }): Promise<boolean> {
@@ -326,7 +333,6 @@ class App {
     });
   }
 
-  /** Sessions that are open in a tab belong to a running pi; close those first. */
   /** Every saved session can go; an open one is closed first. */
   canDelete(_s: SessionSummary) {
     return true;
@@ -372,8 +378,8 @@ class App {
     });
     if (!ok) return;
 
-    // this page lets go of the open ones; the server stops their pi before it deletes the file
     for (const chat of open) {
+      this.#cancelFollow(chat);
       this.#closed.add(chat.runtime.id);
       chat.dispose();
       this.chats = this.chats.filter((c) => c !== chat);
@@ -390,7 +396,7 @@ class App {
     if (this.selecting && (failed === 0 || this.picked.length === 0)) this.stopSelect();
   }
 
-  /** Delete an open chat that has no row from disk: its file if pi has one, else there is nothing to delete but itself. */
+  /** Delete an open chat that has no row from disk: its file if pi has one, else close it directly. */
   async deleteChat(chat: Chat) {
     const file = chat.sessionFile;
     if (file) {
@@ -401,11 +407,12 @@ class App {
     if (ok) await this.closeChat(chat);
   }
 
-  /** The server stopped these runtimes to delete their session: a chat this page still has for one is gone too. */
+  /** The server stopped these runtimes to delete their session: drop any open chats for them. */
   #dropClosed(ids: string[]) {
     const left = this.chats.filter((c) => ids.includes(c.runtime.id));
     if (!left.length) return;
     for (const chat of left) {
+      this.#cancelFollow(chat);
       chat.dispose();
       this.#closed.add(chat.runtime.id);
     }
@@ -441,7 +448,6 @@ class App {
     setNotifyEnabled(this.notifyOn);
   }
 
-  #sessionsTimer: ReturnType<typeof setTimeout> | undefined;
   refreshSessionsSoon() {
     clearTimeout(this.#sessionsTimer);
     this.#sessionsTimer = setTimeout(() => void this.refreshSessions(), 800);
@@ -451,12 +457,15 @@ class App {
     this.currentId = id;
     this.inspectorDrawer = false;
     const c = this.chats.find((x) => x.runtime.id === id);
-    if (c) c.unseen = false;
+    if (c) {
+      c.unseen = false;
+      c.editors.pollSoon(150);
+    }
     this.sidebarOpen = false;
     const url = new URL(location.href);
     if (id) url.searchParams.set('r', id);
     else url.searchParams.delete('r');
-    history.replaceState(null, '', url);
+    overlays.setUrl(url);
   }
 
   /** `/reload`: pi has no in-process reload over RPC, so restart it on the same session. */
@@ -466,85 +475,6 @@ class App {
       this.#replace(chat, rt);
       this.select(rt.id);
     } catch (e) { this.#fail(e); }
-  }
-
-  #watchingUpdates = false;
-
-  async refreshUpdates() {
-    try {
-      const s = await api.updates();
-      this.updates.offer = s.offer;
-      this.updates.running = s.running;
-    } catch { /* an older server has no /api/update */ }
-    try { this.oven = await api.ovenStatus(); } catch { /* an older server cannot update itself */ }
-  }
-
-  /** The newest pi-oven build the server knows of (its own background check). */
-  oven = $state<OvenStatus | null>(null);
-  /** A pi/package update whose card was closed: hidden until the offer changes (a newer pi, other packages). */
-  piDismissed = $state<string | null>(load<string | null>('pi-oven.pi-dismissed', null));
-  get piOfferKey() {
-    const o = this.updates.offer;
-    return o ? JSON.stringify([o.pi?.[1] ?? null, [...o.extensions].sort()]) : null;
-  }
-  dismissPi() {
-    this.piDismissed = this.piOfferKey;
-    save('pi-oven.pi-dismissed', this.piDismissed);
-  }
-
-  /** A build whose notice was closed: not shown again until a newer one. */
-  ovenDismissed = $state<string | null>(load<string | null>('pi-oven.oven-dismissed', null));
-  dismissOven() {
-    this.ovenDismissed = this.oven?.latest ?? null;
-    save('pi-oven.oven-dismissed', this.ovenDismissed);
-  }
-  get ovenNotice() {
-    const o = this.oven;
-    return this.ovenPhase !== 'idle' || (!!o?.available && o.latest !== this.ovenDismissed);
-  }
-  ovenPhase = $state<'idle' | 'applying' | 'restarting' | 'failed'>('idle');
-  ovenError = $state('');
-
-  /** Replace pi-oven with the newest release and restart it (same arguments); the page reloads when it is back. */
-  async ovenUpdate(confirm = true) {
-    if (this.ovenPhase === 'applying' || this.ovenPhase === 'restarting') return;
-    const o = this.oven;
-    if (confirm) {
-      const ok = await this.ask({ title: t('oven.askTitle'), body: t('oven.askBody'), items: o?.latest ? [`${o.current ?? '?'} → ${o.latest}`] : [], confirm: t('oven.apply') });
-      if (!ok) return;
-    }
-    this.ovenPhase = 'applying';
-    this.ovenError = '';
-    const before = (await api.info().catch(() => null))?.build ?? null;
-    let want: string;
-    try { want = (await api.ovenApply()).latest; }
-    catch (e) { this.ovenError = e instanceof Error ? e.message : String(e); this.ovenPhase = 'failed'; return; }
-    this.ovenPhase = 'restarting';
-    // a restart takes well under a second: a different build answering is the sign (an older release says none)
-    const end = Date.now() + 90_000;
-    while (Date.now() < end) {
-      await new Promise((r) => setTimeout(r, 700));
-      const now = await api.info().catch(() => null);
-      if (now && (now.build === want || (now.build ?? null) !== before)) { location.reload(); return; }
-    }
-    this.ovenError = t('oven.notBack');
-    this.ovenPhase = 'failed';
-  }
-
-  /** Runs `pi update` on the server. Open sessions keep the old pi until they are restarted. */
-  async runUpdate(target: UpdateTarget) {
-    if (this.updates.running) return;
-    this.updates.running = true;
-    this.updates.result = null;
-    try {
-      const r = await api.runUpdate(target);
-      this.updates.result = { ok: r.ok, output: r.output };
-    } catch (e) {
-      this.updates.result = { ok: false, output: e instanceof Error ? e.message : String(e) };
-    } finally {
-      this.updates.running = false;
-      await this.refreshUpdates();
-    }
   }
 
   /** After an update: start pi again in every open session that is not working right now. */
@@ -564,37 +494,54 @@ class App {
     this.flash(failed ? t('appmsg.restartFailed', { n: failed }) : busy ? t('appmsg.restartBusy', { n: busy }) : t('appmsg.restarted'));
   }
 
-  /** A pi that ended because some device restarted it (/reload, "restart sessions" after an update) has a successor on
-      the same session file: switch this tab to it instead of leaving it on "pi has exited". A pi that was closed or
-      crashed has none, and the tab stays as it is with its "reopen" button. */
-  #followRestart(chat: Chat) {
-    const file = chat.sessionFile;
-    if (!file) return;
-    for (const wait of [800, 2500, 6000]) {
-      setTimeout(async () => {
-        if (!this.chats.includes(chat) || chat.link !== 'exited') return; // closed, or already followed
-        const list = await api.runtimes().catch(() => []);
-        if (list.some((r) => r.sessionPath === file && r.id !== chat.runtime.id)) await this.reopenChat(chat, true);
-      }, wait);
+  #cancelFollow(chat: Chat) {
+    const id = this.#followTimers.get(chat);
+    if (id !== undefined) {
+      clearTimeout(id);
+      this.#followTimers.delete(chat);
     }
   }
 
-  #reopening = new WeakSet<Chat>();
+  #clearFollowTimers() {
+    for (const id of this.#followTimers.values()) clearTimeout(id);
+    this.#followTimers.clear();
+  }
 
-  /** A session whose pi has ended (or that a restarted server no longer knows): start pi again on the same session
-      file, in the same place in the list. A session never saved has no file: its folder is opened fresh. */
+  /** Follow a successor runtime if another device restarted this session (e.g. `/reload` or update restart). */
+  #followRestart(chat: Chat) {
+    const file = chat.sessionFile;
+    if (!file || this.#followTimers.has(chat)) return;
+    const delays = [800, 1700, 3500]; // 0.8s, 2.5s, 6.0s cumulative
+    let step = 0;
+    const probe = async () => {
+      this.#followTimers.delete(chat);
+      if (!this.chats.includes(chat) || chat.link !== 'exited') return;
+      const list = await api.runtimes().catch(() => []);
+      if (!this.chats.includes(chat) || chat.link !== 'exited') return;
+      if (list.some((r) => r.sessionPath === file && r.id !== chat.runtime.id)) {
+        await this.reopenChat(chat, true);
+        if (!this.chats.includes(chat) || chat.link !== 'exited') return;
+      }
+      if (step < delays.length) {
+        this.#followTimers.set(chat, setTimeout(() => void probe(), delays[step++]));
+      }
+    };
+    this.#followTimers.set(chat, setTimeout(() => void probe(), delays[step++]));
+  }
+
+  /** Start pi again on the same session file in the same list position. */
   async reopenChat(chat: Chat, quiet = false) {
     if (!this.chats.includes(chat) || this.#reopening.has(chat)) return;
     this.#reopening.add(chat);
     try {
       const rt = await api.openRuntime({ cwd: chat.runtime.cwd, sessionPath: chat.sessionFile });
-      if (!this.chats.includes(chat)) return; // closed meanwhile
+      if (!this.chats.includes(chat)) return;
       const wasCurrent = this.currentId === chat.runtime.id;
       this.#replace(chat, rt);
       if (wasCurrent) this.select(rt.id);
       if (!quiet) this.flash(t('appmsg.reopened'));
     } catch (e) {
-      if (quiet) return; // the button stays there to try again
+      if (quiet) return;
       this.flash(t('appmsg.reopenFailed', { err: e instanceof Error ? e.message : String(e) }));
     } finally {
       this.#reopening.delete(chat);
@@ -619,7 +566,6 @@ class App {
 
   /** Pick a folder for this session (the picker calls `moveSession` with it). */
   startMove(s: SessionSummary) {
-    // a run in flight would still be writing to the original while it is copied
     if (this.chatFor(s.path)?.running) return this.flash(t('appmsg.moveBusy'));
     this.moveTarget = s;
     this.folderPicker = true;
@@ -627,31 +573,40 @@ class App {
 
   /** Copy the session into `cwd`, open the copy, then ask whether the original should go. */
   async moveSession(s: SessionSummary, cwd: string) {
-    let b: Branched;
+    if (this.#moving) return;
+    this.#moving = true;
     try {
-      b = await api.moveSession(s.path, cwd);
-    } catch (e) { return this.#fail(e); }
-    try {
-      const rt = await api.openRuntime({ cwd: b.cwd, sessionPath: b.path });
-      const chat = this.#attach(rt);
-      this.select(chat.runtime.id);
-      // The history still names the old folder; say so before the model works from it.
-      chat.prefill = { text: t('appmsg.movedNote', { from: s.cwd, to: b.cwd }), n: Date.now() };
-    } catch (e) { this.#fail(e); }
-    void this.refreshSessions();
-    const title = s.name || s.preview || S.untitled;
-    const drop = await this.ask({ title: t('appmsg.moveDelTitle'), body: t('appmsg.moveDelBody', { folder: s.cwd }), items: [title], confirm: t('appmsg.del'), danger: true });
-    if (!drop) return this.flash(t('appmsg.moved'));
-    const open = this.chatFor(s.path);
-    if (open) {
-      open.dispose();
-      this.chats = this.chats.filter((c) => c !== open);
+      let b: Branched;
+      try {
+        b = await api.moveSession(s.path, cwd);
+      } catch (e) { return this.#fail(e); }
+      let opened: Chat | null = null;
+      try {
+        const rt = await api.openRuntime({ cwd: b.cwd, sessionPath: b.path });
+        opened = this.#attach(rt);
+        this.select(opened.runtime.id);
+        opened.prefill = { text: t('appmsg.movedNote', { from: s.cwd, to: b.cwd }), n: Date.now() };
+      } catch (e) { this.#fail(e); }
+      void this.refreshSessions();
+      if (b.path === s.path) return this.flash(t('appmsg.moved'));
+      const title = s.name || s.preview || S.untitled;
+      const drop = await this.ask({ title: t('appmsg.moveDelTitle'), body: t('appmsg.moveDelBody', { folder: s.cwd }), items: [title], confirm: t('appmsg.del'), danger: true });
+      if (!drop) return this.flash(t('appmsg.moved'));
+      const open = this.chatFor(s.path);
+      if (open && open !== opened) {
+        this.#cancelFollow(open);
+        this.#closed.add(open.runtime.id);
+        open.dispose();
+        this.chats = this.chats.filter((c) => c !== open);
+      }
+      try {
+        this.#dropClosed((await api.deleteSession(s.path, true))?.closed ?? []);
+        this.sessions = this.sessions.filter((x) => x.path !== s.path);
+        this.flash(t('appmsg.movedDeleted'));
+      } catch (e) { this.#fail(e); }
+    } finally {
+      this.#moving = false;
     }
-    try {
-      this.#dropClosed((await api.deleteSession(s.path, true))?.closed ?? []);
-      this.sessions = this.sessions.filter((x) => x.path !== s.path);
-      this.flash(t('appmsg.movedDeleted'));
-    } catch (e) { this.#fail(e); }
   }
 
   /** Open the session file a branch just created, and put the message to rewrite in its composer. */
@@ -670,6 +625,7 @@ class App {
       const ok = await this.ask({ title: t('appmsg.unsavedTitle'), body: t('appmsg.unsavedBody'), items: chat.editors.docs.filter((d) => d.dirty).map((d) => d.path), confirm: t('editor.discard'), danger: true });
       if (!ok) return;
     }
+    this.#cancelFollow(chat);
     chat.dispose();
     this.chats = this.chats.filter((c) => c !== chat);
     this.#closed.add(chat.runtime.id);
@@ -678,89 +634,6 @@ class App {
     void this.refreshSessions();
   }
 
-  /** The list as an icon strip: only where it is a column, never as the phone drawer. */
-  get rail() {
-    return this.wide && this.sidebarFolded;
-  }
-
-  toggleSidebarFold() {
-    this.sidebarFolded = !this.sidebarFolded;
-    save('pi-oven.sidebar-folded', this.sidebarFolded);
-    if (this.sidebarFolded) this.stopSelect();
-    this.foldAnim = true;
-    setTimeout(() => (this.foldAnim = false), 260);
-  }
-
-  setInspectorTab(t: InspectorTab) {
-    this.inspectorTab = t;
-    save('pi-oven.inspector-tab', t);
-  }
-
-  /** Show the right panel on a given tab (from a menu item, for instance). */
-  openInspector(t: InspectorTab) {
-    this.setInspectorTab(t);
-    if (this.narrow) this.inspectorDrawer = true;
-    else if (!this.inspectorOpen) {
-      this.inspectorOpen = true;
-      save('pi-oven.inspector', true);
-    }
-  }
-
-  setInspectorWidth(w: number, persist = false) {
-    this.inspectorW = Math.min(760, Math.max(280, Math.round(w)));
-    if (persist) save('pi-oven.inspector-w', this.inspectorW);
-  }
-
-  get showInspector() {
-    return this.narrow ? this.inspectorDrawer : this.inspectorOpen;
-  }
-
-  toggleInspector() {
-    if (this.narrow) {
-      this.inspectorDrawer = !this.inspectorDrawer;
-      return;
-    }
-    this.inspectorOpen = !this.inspectorOpen;
-    save('pi-oven.inspector', this.inspectorOpen);
-  }
-
-  #watchingViewport = false;
-
-  watchViewport() {
-    if (this.#watchingViewport) return;
-    this.#watchingViewport = true;
-    const mq = window.matchMedia('(max-width: 1100px)');
-    const sync = () => {
-      this.narrow = mq.matches;
-      if (!mq.matches) this.inspectorDrawer = false;
-    };
-    sync();
-    mq.addEventListener('change', sync);
-    const wq = window.matchMedia('(min-width: 901px)');
-    const syncWide = () => (this.wide = wq.matches);
-    syncWide();
-    wq.addEventListener('change', syncWide);
-  }
-
-  setTheme(t: Theme) {
-    this.theme = t;
-    save('pi-oven.theme', t);
-    this.applyTheme();
-  }
-
-  cycleTheme() {
-    this.theme = this.theme === 'dark' ? 'light' : this.theme === 'light' ? 'auto' : 'dark';
-    save('pi-oven.theme', this.theme);
-    this.applyTheme();
-  }
-
-  applyTheme() {
-    const el = document.documentElement;
-    el.setAttribute('data-theme', this.theme);
-  }
-
-  #lastAuth: 'wrong' | 'locked' = 'wrong';
-
   #fail(e: unknown) {
     if (e instanceof AuthError) { this.#lastAuth = e.why; this.#stopEvents(); this.status = 'auth'; }
     else this.error = (e as Error).message === 'network' ? t('appmsg.network') : (e as Error).message;
@@ -768,6 +641,8 @@ class App {
 }
 
 export const app = new App();
+setAuthHandler((why) => app.handleAuthError(why));
+limits.setReadyCheck(() => app.status === 'ready');
 
 // Coming back to the tab counts as having seen the current session.
 window.addEventListener('focus', () => {
@@ -778,23 +653,30 @@ window.addEventListener('focus', () => {
 // Back from the background (a phone puts a page to sleep and its connections with it), or the network is back:
 // prioritize the visible session immediately, then stagger background sessions so mobile radios aren't saturated.
 let hiddenAt = 0;
-const wake = () => {
-  if (document.hidden) {
+let wakeTimers: ReturnType<typeof setTimeout>[] = [];
+const clearWakeTimers = () => {
+  for (const id of wakeTimers) clearTimeout(id);
+  wakeTimers = [];
+};
+const wake = (force = false) => {
+  if (document.hidden && !force) {
     hiddenAt = Date.now();
+    clearWakeTimers();
     return;
   }
   const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
   hiddenAt = 0;
+  clearWakeTimers();
   const cur = app.current;
-  if (cur) cur.conn.nudge(awayMs);
-  app.wakeEvents(awayMs);
+  if (cur) cur.conn.nudge(awayMs, force);
+  app.wakeEvents(awayMs, force);
   let i = 0;
   for (const c of app.chats) {
     if (c === cur) continue;
     const delay = 150 * ++i;
-    setTimeout(() => { if (!document.hidden && app.chats.includes(c)) c.conn.nudge(awayMs); }, delay);
+    wakeTimers.push(setTimeout(() => { if (!document.hidden && app.chats.includes(c)) c.conn.nudge(awayMs, force); }, delay));
   }
 };
-document.addEventListener('visibilitychange', wake);
-window.addEventListener('pageshow', wake);
-window.addEventListener('online', wake);
+document.addEventListener('visibilitychange', () => wake(false));
+window.addEventListener('pageshow', () => wake(false));
+window.addEventListener('online', () => wake(true));

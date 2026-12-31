@@ -19,7 +19,7 @@
   box-sizing: border-box;
   overflow: auto;
   overscroll-behavior: contain;
-  z-index: 20;
+  z-index: var(--z-sheet);
   padding: 8px;
   background: var(--raised);
   border: 1px solid var(--rule);
@@ -50,7 +50,7 @@
 }
 .dock .composer .line.lifted {
   position: relative;
-  z-index: 21;
+  z-index: calc(var(--z-sheet) + 1);
 }
 /* inside the line, the menu sits under the line's own controls */
 .dock .composer .sheet {
@@ -84,12 +84,12 @@
   align-items: center;
 }
 @media (hover: hover) {
-  .dock .sheet button:not(.btn):hover,
-  .dock .sheet button.on {
+  .dock .sheet button:not(.btn):hover {
     background: var(--paper-sunk);
   }
 }
 .dock .sheet button.on {
+  background: var(--paper-sunk);
   font-weight: 650;
 }
 .dock .sheet small,

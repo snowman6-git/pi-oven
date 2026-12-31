@@ -76,17 +76,10 @@ export interface AuthSession { id: string; device: string; createdAt: number; la
     poll that schedules its next round after this one) would freeze with it. What the person started has no limit. */
 const BG = 15_000;
 
-async function call<T>(path: string, init: RequestInit = {}, timeoutMs = 0): Promise<T> {
-  const ctl = timeoutMs ? new AbortController() : null;
-  const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : undefined;
-  try {
-    return await send<T>(path, ctl ? { ...init, signal: ctl.signal } : init);
-  } catch (e) {
-    if (ctl?.signal.aborted) throw new Error('timeout');
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
+/** Optional central callback invoked whenever any HTTP request receives 401 or 429 (auth lock). */
+let onAuthError: ((why: 'wrong' | 'locked') => void) | null = null;
+export function setAuthHandler(fn: (why: 'wrong' | 'locked') => void) {
+  onAuthError = fn;
 }
 
 /** A token the server refused is dropped, unless another login replaced it meanwhile (an old request's answer must
@@ -95,31 +88,69 @@ export function forget(sent: string | null) {
   if (sent && auth.token === sent) auth.token = null;
 }
 
-async function send<T>(path: string, init: RequestInit): Promise<T> {
+interface RequestOptions {
+  timeoutMs?: number;
+  noAuth?: boolean;
+  /** Keep a 404 response intact instead of throwing HttpError (used by taskOutput when nothing is written yet). */
+  allow404?: boolean;
+  /** Skip invoking the global auth transition callback (used by login itself). */
+  suppressAuthHook?: boolean;
+}
+
+/** Single unified HTTP primitive: attaches auth + language headers, manages combined AbortController/timeout,
+    and normalizes 401 / 429 / network / timeout errors across JSON, text, blob, and SSE endpoints. */
+async function request(path: string, init: RequestInit = {}, opts: RequestOptions = {}): Promise<Response> {
+  const { timeoutMs = 0, noAuth = false, allow404 = false, suppressAuthHook = false } = opts;
   const headers = new Headers(init.headers);
-  const sent = auth.token;
+  const sent = noAuth ? null : auth.token;
   if (sent) headers.set('Authorization', `Bearer ${sent}`);
-  headers.set('X-Pi-Oven-Lang', currentLang()); // the server words its errors in the page's language
-  if (init.body) headers.set('Content-Type', 'application/json');
-  let res: Response;
+  headers.set('X-Pi-Oven-Lang', currentLang());
+  if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+
+  const ctl = timeoutMs > 0 ? new AbortController() : null;
+  let timedOut = false;
+  const callerSignal = init.signal;
+  const onCallerAbort = () => ctl?.abort();
+  if (ctl && callerSignal) {
+    if (callerSignal.aborted) ctl.abort();
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = ctl ? setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs) : undefined;
   try {
-    res = await fetch(serverUrl.value + path, { ...init, headers });
-  } catch {
-    throw new Error('network');
+    let res: Response;
+    try {
+      res = await fetch(serverUrl.value + path, { ...init, headers, signal: ctl ? ctl.signal : callerSignal });
+    } catch (e) {
+      if (timedOut) throw new Error('timeout');
+      if (callerSignal?.aborted) throw e;
+      throw new Error('network');
+    }
+    if (res.status === 401) {
+      if (!noAuth) forget(sent);
+      if (!suppressAuthHook) onAuthError?.('wrong');
+      throw new AuthError('wrong');
+    }
+    if (res.status === 429) {
+      if (!suppressAuthHook) onAuthError?.('locked');
+      throw new AuthError('locked');
+    }
+    if (!res.ok && !(allow404 && res.status === 404)) {
+      const body = await res.json().catch(() => null);
+      throw new HttpError(body?.error ?? `${res.status} ${res.statusText}`, res.status, body);
+    }
+    return res;
+  } finally {
+    clearTimeout(timer);
+    if (ctl && callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
   }
-  if (res.status === 401) {
-    forget(sent);
-    throw new AuthError();
-  }
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    throw new HttpError(body?.error ?? `${res.status} ${res.statusText}`, res.status, body);
-  }
+}
+
+async function call<T>(path: string, init: RequestInit = {}, timeoutMs = 0): Promise<T> {
+  const res = await request(path, init, { timeoutMs });
   return res.status === 204 ? (undefined as T) : res.json();
 }
 
-/** The newest release's server binary against the one running (first 12 hex digits of SHA-256). */
-/** What the server's background check last found. */
+/** What the server's background check last found (first 12 hex digits of SHA-256 against the newest release). */
 export interface OvenStatus { auto: boolean; available: boolean; tag: string | null; latest: string | null; current: string | null; checkedAt: number | null }
 
 export interface OvenRelease { tag: string; current: string | null; latest: string; upToDate: boolean; updatedAt: string; notes: string }
@@ -143,18 +174,8 @@ export interface GitFile { path: string; status: string; staged: boolean; unstag
 export interface GitCommit { hash: string; subject: string; when: number }
 export interface GitOverview { repo: boolean; branch: string | null; root: string | null; files: GitFile[]; truncated: boolean; commits: GitCommit[] }
 
-async function callText(path: string): Promise<string> {
-  const headers = new Headers();
-  const sent = auth.token;
-  if (sent) headers.set('Authorization', `Bearer ${sent}`);
-  headers.set('X-Pi-Oven-Lang', currentLang()); // the server words its errors in the page's language
-  let res: Response;
-  try { res = await fetch(serverUrl.value + path, { headers }); } catch { throw new Error('network'); }
-  if (res.status === 401) {
-    forget(sent);
-    throw new AuthError();
-  }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+async function callText(path: string, timeoutMs = 0): Promise<string> {
+  const res = await request(path, {}, { timeoutMs });
   return res.text();
 }
 
@@ -188,10 +209,10 @@ export const api = {
   probeModels: (body: { baseUrl: string; apiKey?: string; provider?: string }) =>
     call<{ ids: string[] }>('/api/models/probe', { method: 'POST', body: JSON.stringify(body) }),
   sessionTree: (path: string) => call<SessionTree>(`/api/sessions/tree?path=${encodeURIComponent(path)}`),
-  /** A new session file holding only the way from the start to `leaf` (null: nothing before the message). */
   /** A copy of the session that belongs to another folder (the original stays). */
   moveSession: (path: string, cwd: string) =>
     call<Branched>('/api/sessions/move', { method: 'POST', body: JSON.stringify({ path, cwd }) }),
+  /** A new session file holding only the way from the start to `leaf` (null: nothing before the message). */
   branchSession: (path: string, leaf: string | null, textOf?: string) =>
     call<Branched>('/api/sessions/branch', { method: 'POST', body: JSON.stringify({ path, leaf, textOf }) }),
   git: (id: string) => call<GitOverview>(`/api/runtimes/${id}/git`),
@@ -229,7 +250,7 @@ export const api = {
   statFiles: (id: string, paths: string[]) =>
     call<Record<string, FileStat | null>>(`/api/runtimes/${id}/files/stat`, { method: 'POST', body: JSON.stringify({ paths }) }, BG),
   gitDiff: (id: string, path: string) => callText(`/api/runtimes/${id}/git/diff?path=${encodeURIComponent(path)}`),
-  info: (timeoutMs = BG) => call<{ version: string; build?: string | null; home: string; sessionsDir: string }>('/api/info', {}, timeoutMs),
+  info: (timeoutMs = BG) => call<{ version: string; build?: string | null; home: string; sessionsDir: string; authRequired?: boolean }>('/api/info', {}, timeoutMs),
   ovenCheck: () => call<OvenRelease>('/api/oven/update'),
   ovenStatus: () => call<OvenStatus>('/api/oven/status'),
   setOvenAuto: (enabled: boolean) => call<OvenStatus>('/api/oven/auto', { method: 'PUT', body: JSON.stringify({ enabled }) }),
@@ -282,31 +303,9 @@ export const api = {
   longAct: (id: string, action: 'now' | 'stop') =>
     call<void>(`/api/runtimes/${id}/retry`, { method: 'POST', body: JSON.stringify({ action }) }),
   async taskOutput(id: string, task: string, tail = 24 * 1024): Promise<{ text: string; total: number }> {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), BG);
-    const headers = new Headers();
-    const sent = auth.token;
-    if (sent) headers.set('Authorization', `Bearer ${sent}`);
-    headers.set('X-Pi-Oven-Lang', currentLang());
-    try {
-      let res: Response;
-      try {
-        res = await fetch(`${serverUrl.value}/api/runtimes/${id}/tasks/${task}/output?tail=${tail}`, { headers, signal: ctl.signal });
-      } catch {
-        if (ctl.signal.aborted) throw new Error('timeout');
-        throw new Error('network');
-      }
-      if (res.status === 401) {
-        forget(sent);
-        throw new AuthError();
-      }
-      if (res.status === 429) throw new AuthError('locked');
-      if (res.status === 404) return { text: '', total: 0 };       // nothing written yet
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-      return { text: await res.text(), total: Number(res.headers.get('x-total-bytes') ?? 0) };
-    } finally {
-      clearTimeout(timer);
-    }
+    const res = await request(`/api/runtimes/${id}/tasks/${task}/output?tail=${tail}`, {}, { timeoutMs: BG, allow404: true });
+    if (res.status === 404) return { text: '', total: 0 };       // nothing written yet
+    return { text: await res.text(), total: Number(res.headers.get('x-total-bytes') ?? 0) };
   },
   closeRuntime: (id: string) => call<void>(`/api/runtimes/${id}`, { method: 'DELETE' }),
   mkdir: (parent: string, name: string) =>
@@ -315,48 +314,33 @@ export const api = {
     call<DirListing>(`/api/fs?${new URLSearchParams({ ...(path ? { path } : {}), hidden: String(hidden) })}`),
   /** An image file's bytes as a blob URL for an `<img>` (which cannot send the token in a header). The caller revokes it. */
   async rawBlobUrl(id: string, path: string, v = 0, signal?: AbortSignal): Promise<string> {
-    const headers = new Headers();
-    const sent = auth.token;
-    if (sent) headers.set('Authorization', `Bearer ${sent}`);
     const q = new URLSearchParams({ path, v: String(v) });
-    let res: Response;
-    try { res = await fetch(`${serverUrl.value}/api/runtimes/${id}/files/raw?${q}`, { headers, signal }); } catch (e) {
-      if (signal?.aborted) throw e;
-      throw new Error('network');
-    }
-    if (res.status === 401) {
-      forget(sent);
-      throw new AuthError();
-    }
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const res = await request(`/api/runtimes/${id}/files/raw?${q}`, { signal }, { timeoutMs: BG * 2 });
     return URL.createObjectURL(await res.blob());
   },
   /** What changed on the server, for every page: the SSE stream, read with fetch so the token goes in a header. */
   eventsStream(signal: AbortSignal): Promise<Response> {
-    const headers = new Headers({ Accept: 'text/event-stream' });
+    const headers = new Headers({ Accept: 'text/event-stream', 'X-Pi-Oven-Lang': currentLang() });
     if (auth.token) headers.set('Authorization', `Bearer ${auth.token}`);
     return fetch(`${serverUrl.value}/api/events`, { headers, signal });
   },
   /** Trade a secret (token or password) for this browser's own session token, and keep that. `null` from the server
       means it asks for nothing. */
   async login(secret: string): Promise<void> {
-    const headers = new Headers({ 'Content-Type': 'application/json', 'X-Pi-Oven-Lang': currentLang() });
-    let res: Response;
-    try { res = await fetch(`${serverUrl.value}/api/login`, { method: 'POST', headers, body: JSON.stringify({ secret, device: deviceName() }) }); } catch { throw new Error('network'); }
-    if (res.status === 401) throw new AuthError();
-    if (res.status === 429) throw new AuthError('locked');
-    if (!res.ok) throw new HttpError(`${res.status} ${res.statusText}`, res.status);
+    const res = await request('/api/login', { method: 'POST', body: JSON.stringify({ secret, device: deviceName() }) }, { noAuth: true, suppressAuthHook: true });
     auth.token = ((await res.json()) as { token: string | null }).token;
   },
   logout: () => call<void>('/api/logout', { method: 'POST' }),
-  /** One-use ticket for opening a WebSocket (the browser cannot send a header there). Short timeout so stale mobile TCP pools fail fast. */
-  ticket: () => call<{ ticket: string }>('/api/ticket', { method: 'POST' }, 4_000).then((r) => r.ticket),
+  /** One-use ticket for opening a WebSocket (the browser cannot send a header there). */
+  ticket: () => call<{ ticket: string }>('/api/ticket', { method: 'POST' }, 10_000).then((r) => r.ticket),
   authSessions: () => call<{ current: string | null; sessions: AuthSession[] }>('/api/auth/sessions', {}, BG),
   revokeSession: (id: string) => call<void>(`/api/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  wsUrl(id: string, ticket: string) {
+  wsUrl(id: string, ticket?: string) {
     const base = new URL(serverUrl.value || location.origin);
     const proto = base.protocol === 'https:' ? 'wss' : 'ws';
-    return `${proto}://${base.host}/api/runtimes/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
+    const prefix = serverUrl.value ? base.pathname.replace(/\/+$/, '') : '';
+    const q = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
+    return `${proto}://${base.host}${prefix}/api/runtimes/${encodeURIComponent(id)}/ws${q}`;
   },
 };
 
@@ -377,8 +361,8 @@ export interface AgentDef {
   thinking?: string | null; role?: string | null; kind: 'builtin' | 'user' | 'project' | 'external'; context?: string | null; tools: number; edits: boolean;
 }
 
-/** The model a new session starts on (the one last picked) and each model's starting level, `provider/model` → level. */
-/** `thinking`: `provider/model` → level, or `pi` (pi's own, not the provider's recommended one). `hidden`: models left out of the model menu, `hiddenProviders`: whole providers left out. */
+/** Last-picked new-session model, per-model starting thinking levels (`provider/model` → level or `'pi'`),
+    and models/providers hidden from the model menu. */
 export interface ModelPrefs { last?: [string, string]; thinking: Record<string, ThinkingLevel | 'pi'>; hidden: string[]; hiddenProviders: string[] }
 
 export interface UsageRow { provider: string; model: string; requests: number; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number }

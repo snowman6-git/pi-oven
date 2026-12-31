@@ -34,7 +34,7 @@
           <li>
             <span class="name mono" data-priv={p.source.startsWith('npm:') ? undefined : 'paths'}>{p.name}</span>
             {#if offer?.extensions.includes(p.name)}<span class="new">{t('about.updatable')}</span>{/if}
-            <span class="v mono">{p.version ?? (p.source.startsWith('npm:') ? '' : p.source)}</span>
+            <span class="v mono" data-priv={p.source.startsWith('npm:') ? undefined : 'paths'}>{p.version ?? (p.source.startsWith('npm:') ? '' : p.source)}</span>
             {#if p.description}<small>{p.description}</small>{/if}
           </li>
         {/each}
@@ -48,7 +48,7 @@
       <ul>
         {#each info.mcp as m (m.name)}
           <li class:off={m.disabled}>
-            <span class="name mono">{m.name}</span>
+            <span class="name mono" data-priv="hosts">{m.name}</span>
             <span class="v">
               {[m.transport, m.tools != null ? t('about.tools', { n: m.tools }) : null, m.prompts ? t('about.prompts', { n: m.prompts }) : null,
                 m.disabled ? t('about.disabled') : null, !m.configured ? t('about.projectOnly') : null].filter(Boolean).join(' · ')}

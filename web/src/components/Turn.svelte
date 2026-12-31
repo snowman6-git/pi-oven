@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from '../lib/i18n.svelte';
+  import { locale } from '../lib/i18n';
   import WaitBubble from './WaitBubble.svelte';
   import type { Block, Chat, Item, ToolBlock } from '../lib/chat.svelte';
   import { app } from '../lib/app.svelte';
@@ -8,12 +9,12 @@
   import { S } from '../lib/strings';
   import { messageKey } from '../lib/pins.svelte';
   import { formatMs, formatRate, type Speed } from '../lib/speed';
-  import { clock, compactNumber, duration } from '../lib/util';
+  import { clock, compactNumber } from '../lib/util';
   import Icon from './Icon.svelte';
   import Markdown from './Markdown.svelte';
   import ToolRow from './ToolRow.svelte';
   import Thinking from './Thinking.svelte';
-  import { noticeName } from '../addons/subagents';
+  import TurnNotice from './TurnNotice.svelte';
   import { batonText } from '../lib/baton';
   import { restText } from '../lib/rest';
   import BatonLine from './BatonLine.svelte';
@@ -21,7 +22,10 @@
 
   let { item, chat, userIndex, turn }: { item: Item; chat: Chat; userIndex: number; turn: { user: number; end: boolean; hasImages?: boolean } } = $props();
 
-  type Group = { kind: 'text'; text: string; last: boolean } | { kind: 'thinking'; text: string; redacted?: boolean; last: boolean } | { kind: 'tools'; tools: ToolBlock[] };
+  type Group =
+    | { key: string; kind: 'text'; text: string; last: boolean }
+    | { key: string; kind: 'thinking'; text: string; redacted?: boolean; last: boolean }
+    | { key: string; kind: 'tools'; tools: ToolBlock[] };
 
   const groups = $derived.by<Group[]>(() => {
     if (item.kind !== 'assistant') return [];
@@ -32,10 +36,10 @@
       if (b.type === 'tool') {
         const prev = out[out.length - 1];
         if (prev?.kind === 'tools') prev.tools.push(b);
-        else out.push({ kind: 'tools', tools: [b] });
+        else out.push({ key: `tools:${b.id}`, kind: 'tools', tools: [b] });
       } else if (b.type === 'text') {
-        if (b.text) out.push({ kind: 'text', text: b.text, last });
-      } else out.push({ kind: 'thinking', text: b.text, redacted: b.redacted, last });
+        if (b.text) out.push({ key: `text:${i}`, kind: 'text', text: b.text, last });
+      } else out.push({ key: `think:${i}`, kind: 'thinking', text: b.text, redacted: b.redacted, last });
     });
     return out;
   });
@@ -85,9 +89,6 @@
     return out;
   }
 
-  /** A subagent notice opened to its full result. */
-  let saOpen = $state(false);
-
   // ── actions under a block ───────────────────────────────────────────────
   const userText = $derived(item.kind === 'user' ? item.text : '');
   const answerText = $derived(item.kind === 'assistant' ? item.blocks.flatMap((b) => (b?.type === 'text' ? [b.text] : [])).join('\n\n') : '');
@@ -106,13 +107,6 @@
   }
 
   const regenerate = (idx: number) => chat.fork(idx, 'regenerate');
-
-  /** "완료 · 3.2s", "실패 (종료 코드 2) · 1.0s" */
-  function taskLine(task: Extract<Item, { kind: 'task' }>) {
-    const word = t(task.status === 'completed' ? 'turn.task.completed' : task.status === 'killed' ? 'turn.task.killed' : 'turn.task.failed');
-    const code = task.exitCode != null && task.exitCode !== 0 ? t('turn.task.exitCode', { n: task.exitCode }) : '';
-    return [word + code, task.durationMs != null ? duration(task.durationMs) : ''].filter(Boolean).join(' · ');
-  }
 
   /** Whether this block has its actions underneath (they take a row of their own, so nothing overlaps). */
   const showBar = $derived(
@@ -139,23 +133,33 @@
     s && s.tps !== undefined ? `${s.est ? '~' : ''}${formatRate(s.tps)} tok/s${ttft && s.ttft !== undefined ? ` · TTFT ${formatMs(s.ttft)}` : ''}` : s?.ttft !== undefined && ttft ? `TTFT ${formatMs(s.ttft)}` : '';
 
   const waiting = $derived(item.kind === 'assistant' && item.live && item.blocks.length === 0);
-  /** Only what has just arrived shakes; what is drawn again from history (a reload, another device) stays still. */
-  const fresh = (ts?: number | null) => !!ts && Date.now() - ts < 4000;
+  /** Keep content-visibility: visible while a notice turn is waiting for an orb flight to land so getBoundingClientRect() never collapses to 0. */
+  const holding = $derived(
+    (item.kind === 'task' && chat.bgHandoffHold.includes(item.id)) ||
+      (item.kind === 'subagent' && chat.sa.hold.includes(item.key)),
+  );
+  /** Record local mount time once so clock skew between server and browser does not distort shake freshness. */
+  const mountedAt = Date.now();
+  const fresh = (ts?: number | null) => {
+    if (!ts) return false;
+    const now = Date.now();
+    return Math.abs(now - ts) < 4000 && now - mountedAt < 4000;
+  };
 </script>
 
-<article class="turn {item.kind}" class:has-bar={showBar} data-msg={mkey || undefined} use:contextMenu={turnItems}>
+<article class="turn {item.kind}" class:has-bar={showBar} class:holding data-msg={mkey || undefined} use:contextMenu={turnItems}>
   <div class="margin">
     <time>{clock(item.ts)}</time>
     {#if item.kind === 'assistant' && item.usage && item.usage.output > 0}
-      <span class="tok" title={t('turn.tokens', { out: item.usage.output.toLocaleString(), in: item.usage.input.toLocaleString() })}>{compactNumber(item.usage.output)}</span>
+      <span class="tok" title={t('turn.tokens', { out: item.usage.output.toLocaleString(locale()), in: item.usage.input.toLocaleString(locale()) })}>{compactNumber(item.usage.output)}</span>
     {/if}
   </div>
 
-  <div class="body" data-priv={item.kind === 'assistant' ? 'chat' : undefined}>
+  <div class="body">
     {#if item.kind === 'user'}
       <div class="said">
         {#if item.skills.length}
-          <div class="skills">{#each item.skills as s}<span>{s}</span>{/each}</div>
+          <div class="skills" data-priv="paths">{#each item.skills as s}<span>{s}</span>{/each}</div>
         {/if}
         {#if item.text}<div class="text" data-priv="chat">{showcase.text(item.text)}</div>{/if}
         {#if item.images.length}
@@ -178,20 +182,20 @@
         </div>
       {/if}
     {:else if item.kind === 'assistant'}
-      {#each groups as g, gi (gi)}
+      {#each groups as g (g.key)}
         {#if g.kind === 'text'}
-          <Markdown source={showcase.text(g.text)} streaming={item.live && g.last} />
+          <div data-priv="chat"><Markdown source={showcase.text(g.text)} streaming={item.live && g.last} /></div>
         {:else if g.kind === 'thinking'}
-          <Thinking text={g.text} redacted={g.redacted} live={item.live && g.last} />
+          <div data-priv="chat"><Thinking text={g.text} redacted={g.redacted} live={item.live && g.last} /></div>
         {:else}
           <div class="ledger">
-            {#each g.tools as t (t.id)}<ToolRow tool={t} />{/each}
+            {#each g.tools as t (t.id)}<ToolRow tool={t} flight={chat.flight} />{/each}
           </div>
         {/if}
       {/each}
       {#if waiting}<WaitBubble {chat} />{/if}
       {#if liveSpeed}<div class="speed mono" aria-hidden="true">{speedText(liveSpeed)}</div>{/if}
-      {#if item.error}<p class="blk error" class:shake={fresh(item.errorAt)}>{showcase.text(item.error)}</p>{/if}
+      {#if item.error}<p class="blk error" data-priv="chat" class:shake={fresh(item.errorAt)}>{showcase.text(item.error)}</p>{/if}
       {#if item.stop === 'aborted'}<p class="faint">{S.aborted}</p>{/if}
       {#if showBar}
         <div class="acts" role="group" aria-label={t('turn.answerActions')}>
@@ -206,44 +210,25 @@
     {:else if item.kind === 'bash'}
       <div class="ledger">
         <div class="bashrow">
-          <span class="mono"><span class="prompt">$ </span>{showcase.text(item.command)}</span>
-          {#if item.exitCode != null && item.exitCode !== 0}<span class="exit">exit {item.exitCode}</span>{/if}
+          <span class="mono" data-priv="files"><span class="prompt">$ </span>{showcase.text(item.command)}</span>
+          {#if item.exitCode != null && item.exitCode !== 0}<span class="exit">{t('turn.exit', { n: item.exitCode })}</span>{/if}
         </div>
-        {#if item.output}<pre class="mono bashout">{showcase.text(item.output)}</pre>{/if}
+        {#if item.output}<pre class="mono bashout" data-priv="files">{showcase.text(item.output)}</pre>{/if}
       </div>
-    {:else if item.kind === 'task'}
-      <div class="tnotice" class:hold={chat.bgHandoffHold.includes(item.id)} class:bad={item.status !== 'completed'} data-task-notice={item.id}>
-        <span class="tdot" aria-hidden="true"></span>
-        <span class="tnm" data-priv="titles">{showcase.text(item.name)}</span>
-        <span class="tres">{taskLine(item)}</span>
-        <button class="tout" type="button" onclick={() => { chat.bgFocus = item.id; chat.bgOpen = true; }}>{t('turn.viewOutput')}</button>
-      </div>
-    {:else if item.kind === 'subagent'}
-      {@const n = item.notice}
-      <div class="sanotice" class:hold={chat.sa.hold.includes(item.key)} class:bad={n.status !== 'completed'} data-sa-notice={item.key}>
-        <div class="sahead">
-          <span class="tdot" aria-hidden="true"></span>
-          <b class="sanm">{noticeName(n)}</b>
-          <span class="tres">{t(`sa.notice.${n.status}`)}{n.durationMs != null ? ' · ' + duration(n.durationMs) : ''}</span>
-          {#if n.text}<button class="tout" type="button" aria-expanded={saOpen} onclick={() => (saOpen = !saOpen)}>{saOpen ? t('sa.notice.less') : t('sa.notice.more')}</button>{/if}
-        </div>
-        {#if n.text}
-          {#if saOpen}<div class="sabody md" data-priv="chat"><Markdown source={showcase.text(n.text)} /></div>
-          {:else}<p class="saprev" data-priv="chat">{showcase.text(n.text)}</p>{/if}
-        {/if}
-      </div>
+    {:else if item.kind === 'task' || item.kind === 'subagent'}
+      <TurnNotice {item} {chat} />
     {:else if item.kind === 'summary'}
       <details class="sum">
         <summary>{item.label}</summary>
-        <p>{showcase.text(item.text)}</p>
+        <p data-priv="chat">{showcase.text(item.text)}</p>
       </details>
     {:else if item.kind === 'rest'}
       <RestLine note={item.note} />
     {:else if item.kind === 'baton'}
       <BatonLine note={item.note} fresh={fresh(item.ts)} models={chat.models} />
     {:else}
-      {#if item.level === 'info'}<p class="notice">{showcase.text(item.text)}</p>
-      {:else}<p class="blk {item.level}" class:shake={fresh(item.ts)}>{showcase.text(item.text)}</p>{/if}
+      {#if item.level === 'info'}<p class="notice" data-priv="chat">{showcase.text(item.text)}</p>
+      {:else}<p class="blk {item.level}" data-priv="chat" class:shake={fresh(item.ts)}>{showcase.text(item.text)}</p>{/if}
     {/if}
   </div>
 </article>
@@ -259,8 +244,9 @@
     content-visibility: auto;
     contain-intrinsic-size: auto 160px;
   }
-  /* the newest one is where streaming and the flights happen: always fully drawn */
-  .turn:last-of-type {
+  /* the newest one and any turn holding a notice for an orb flight are always fully laid out */
+  .turn:last-of-type,
+  .turn.holding {
     content-visibility: visible;
   }
   .margin {
@@ -345,7 +331,7 @@
     top: 4px;
     left: 14px;
     align-items: center;
-    z-index: 2;
+    z-index: var(--z-sticky);
     display: flex;
     gap: 1px;
     opacity: 0;
@@ -395,115 +381,6 @@
     .bar {
       opacity: 0.7;
       pointer-events: auto;
-    }
-  }
-
-  /* a background task ended: pi's notice, as a bubble */
-  .tnotice {
-    display: inline-flex;
-    align-items: center;
-    gap: 9px;
-    max-width: 100%;
-    padding: 6px 8px 6px 12px;
-    border: 1px solid var(--rule);
-    border-radius: 999px;
-    background: var(--raised);
-    font-size: 13.5px;
-  }
-  .tnotice.hold,
-  .sanotice.hold {
-    visibility: hidden;
-  }
-  /* a background subagent run came back: a small card (its chip flew here), the result's first lines, the rest on request */
-  .sanotice {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border: 1px solid var(--rule);
-    border-radius: 10px;
-    background: var(--raised);
-  }
-  .sanotice.bad {
-    border-color: color-mix(in srgb, var(--bad) 45%, var(--rule));
-  }
-  .sanotice.bad .tdot {
-    background: var(--bad);
-  }
-  .sahead {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    min-width: 0;
-  }
-  .sanm {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-weight: 620;
-  }
-  .sahead .tout {
-    margin-left: auto;
-  }
-  .saprev {
-    margin: 0;
-    color: var(--ink-2);
-    font-size: 14px;
-    line-height: 1.5;
-    display: -webkit-box;
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    white-space: pre-line;
-    overflow-wrap: anywhere;
-  }
-  .sabody {
-    min-width: 0;
-    font-size: 14px;
-    max-height: min(420px, 55dvh);
-    overflow: auto;
-    overscroll-behavior: contain;
-  }
-  .tdot {
-    flex: none;
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-    background: var(--ok);
-  }
-  .tnotice.bad .tdot {
-    background: var(--bad);
-  }
-  .tnotice.bad {
-    border-color: color-mix(in srgb, var(--bad) 45%, var(--rule));
-  }
-  .tnm {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-weight: 620;
-  }
-  .tres {
-    flex: none;
-    color: var(--ink-2);
-    white-space: nowrap;
-  }
-  .tout {
-    flex: none;
-    height: 24px;
-    padding: 0 10px;
-    border-radius: 999px;
-    background: var(--paper-sunk);
-    color: var(--ink-2);
-    font-size: 12.5px;
-  }
-  @media (hover: hover) {
-    .tout:hover {
-      background: var(--rule);
-      color: var(--ink);
     }
   }
 

@@ -2,6 +2,7 @@
 // kind of thing, so a demo can show the file tree and still hide the folder names. The page is changed only in how it
 // looks (blurred, or text replaced as it is drawn); nothing is stored differently.
 
+import { i18n } from './i18n.svelte';
 import { pinRules } from './pinrules.svelte';
 import { scrub, type ScrubOpts } from './scrub';
 
@@ -83,11 +84,29 @@ class Showcase {
     return this.on && this.style === 'example' ? PARTS.filter((p) => this.parts[p.id]).map((p) => p.id) : [];
   }
 
-  /** Text as it should be drawn: unchanged when the mode is off. */
+  #cache = new Map<string, string>();
+  #cacheSig = '';
+  #sig = $derived.by(() => {
+    const ruleSig = pinRules.list.map((r) => `${r.id}:${r.on ? 1 : 0}:${r.pattern}`).join('\0');
+    return `${i18n.lang}|${this.parts.paths ? 1 : 0}${this.parts.user ? 1 : 0}${this.parts.secrets ? 1 : 0}${this.parts.hosts ? 1 : 0}|${this.home}|${this.cwds.join('\0')}|${ruleSig}`;
+  });
+
+  /** Text as it should be drawn: unchanged when the mode is off. Memoized per active scrub configuration. */
   text = (s: string): string => {
     if (!this.on || !s) return s;
     const o: ScrubOpts = { cwds: this.cwds, home: this.home, paths: this.parts.paths, user: this.parts.user, secrets: this.parts.secrets, hosts: this.parts.hosts, rules: pinRules.compiled };
-    return o.paths || o.user || o.secrets || o.hosts ? scrub(s, o) : s;
+    if (!(o.paths || o.user || o.secrets || o.hosts)) return s;
+    const sig = this.#sig;
+    if (sig !== this.#cacheSig) {
+      this.#cache.clear();
+      this.#cacheSig = sig;
+    }
+    const hit = this.#cache.get(s);
+    if (hit !== undefined) return hit;
+    const out = scrub(s, o);
+    if (this.#cache.size > 1500) this.#cache.clear();
+    this.#cache.set(s, out);
+    return out;
   };
 
   /** A tooltip that does not give away what the blurred text beside it hides. */

@@ -29,12 +29,16 @@
     <p class="faint mono" data-priv="hosts">{serverUrl.value || S.serverThisPage}</p>
     {#if app.bootError}<p class="faint mono err" data-priv="hosts">{app.bootError}</p>{/if}
     <button class="btn" type="button" onclick={() => app.boot()}>{S.retry}</button>
-    <form onsubmit={(e) => { e.preventDefault(); apply(); }}>
-      <input class="field mono" data-priv="hosts" bind:value={addr} placeholder="http://localhost:4141" spellcheck="false" aria-label={t('settings.server.title')} />
-      <button class="btn primary" type="submit">{S.serverChange}</button>
-    </form>
-    {#if serverUrl.value}
-      <button class="btn quiet" type="button" onclick={useThisPage}>{S.serverReset}</button>
+    {#if back}
+      <button class="btn primary" type="button" onclick={back}>{S.tokenBack}</button>
+    {:else}
+      <form onsubmit={(e) => { e.preventDefault(); apply(); }}>
+        <input class="field mono" data-priv="hosts" bind:value={addr} placeholder="http://localhost:4141" spellcheck="false" aria-label={t('settings.server.title')} />
+        <button class="btn primary" type="submit">{S.serverChange}</button>
+      </form>
+      {#if serverUrl.value}
+        <button class="btn quiet" type="button" onclick={useThisPage}>{S.serverReset}</button>
+      {/if}
     {/if}
   </div>
 </main>
@@ -75,8 +79,8 @@
   }
   .back {
     position: absolute;
-    top: 12px;
-    left: 12px;
+    top: calc(12px + env(safe-area-inset-top));
+    left: calc(12px + env(safe-area-inset-left));
     width: 40px;
     height: 40px;
   }

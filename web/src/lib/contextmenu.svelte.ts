@@ -70,6 +70,7 @@ export function contextMenu(node: HTMLElement, build: Build) {
   };
 
   const cancel = () => { clearTimeout(timer); timer = undefined; };
+  let activeCleanup: (() => void) | null = null;
 
   const onpointerdown = (e: PointerEvent) => {
     if (e.pointerType !== 'touch') return;
@@ -78,15 +79,29 @@ export function contextMenu(node: HTMLElement, build: Build) {
     const target = e.target;
     timer = setTimeout(() => {
       if (open({ clientX: sx, clientY: sy, target }, true)) {
+        activeCleanup?.();
         // The finger is still down: swallow only the click that its own release produces, nothing later,
         // so a quick tap on a menu item right after the sheet opens still works.
         const swallow = (ev: Event) => { ev.preventDefault(); ev.stopPropagation(); };
-        const disarm = () => removeEventListener('click', swallow, true);
+        let relTimer: ReturnType<typeof setTimeout> | undefined;
+        let maxTimer: ReturnType<typeof setTimeout> | undefined;
+        const disarm = () => {
+          removeEventListener('click', swallow, true);
+          removeEventListener('pointerup', released, true);
+          removeEventListener('pointercancel', released, true);
+          clearTimeout(relTimer);
+          clearTimeout(maxTimer);
+          if (activeCleanup === disarm) activeCleanup = null;
+        };
+        const released = () => {
+          clearTimeout(relTimer);
+          relTimer = setTimeout(disarm, 140);
+        };
+        activeCleanup = disarm;
         addEventListener('click', swallow, { capture: true });
-        const released = () => setTimeout(disarm, 140);
         addEventListener('pointerup', released, { once: true, capture: true });
         addEventListener('pointercancel', released, { once: true, capture: true });
-        setTimeout(disarm, 3000);   // never leave it armed if the release was lost
+        maxTimer = setTimeout(disarm, 3000);   // never leave it armed if the release was lost
         navigator.vibrate?.(8);
       }
     }, LONG_PRESS_MS);
@@ -104,6 +119,7 @@ export function contextMenu(node: HTMLElement, build: Build) {
     update(next: Build) { build = next; },
     destroy() {
       cancel();
+      activeCleanup?.();
       node.removeEventListener('contextmenu', oncontextmenu);
       node.removeEventListener('pointerdown', onpointerdown);
       node.removeEventListener('pointermove', onpointermove);

@@ -18,12 +18,13 @@ export function ring(el: HTMLElement, color: string, spread = 12, ms = 700, stre
     borderRadius: getComputedStyle(el).borderRadius,
     boxShadow: `0 0 0 2px ${color}`,
     pointerEvents: 'none',
-    zIndex: '60',
+    zIndex: 'var(--z-ring, 60)',
     willChange: 'transform, opacity',
   });
   document.body.append(o);
+  // Keep vertical spread proportional on wide chips/trays so the stroke does not distort into thick top/bottom bars.
   const sx = (r.width + spread * 2) / r.width;
-  const sy = (r.height + spread * 2) / r.height;
+  const sy = Math.min((r.height + spread * 2) / r.height, Math.max(sx, 1.38));
   const a = o.animate(
     [
       { transform: 'scale(1)', opacity: strength },

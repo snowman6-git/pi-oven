@@ -56,7 +56,7 @@ const md = new Marked({
       const label = (lang ?? '').split(/\s/)[0];
       return (
         `<div class="code"><div class="code-bar"><span>${esc(label)}</span>` +
-        `<button type="button" data-copy>${S.copy}</button></div>` +
+        `<button type="button" class="copy" data-copy>${S.copy}</button></div>` +
         `<pre><code class="hljs">${highlight(text, label)}</code></pre></div>`
       );
     },

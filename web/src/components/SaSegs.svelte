@@ -1,10 +1,9 @@
 <script lang="ts">
-  // One small bar per agent of a subagent run, in its colour: done (green), working (amber, with the slow glow),
-  // waiting (the rule), failed (red). The same marks in the chip, the tray and the sheet. `dot` makes it the point
-  // a flight leaves from or lands on (BgFlight looks for `.dot`).
+  // One small bar per agent of a subagent run, in its colour: done (green), working (amber),
+  // waiting (the rule), failed (red). Shared by the chip and the tray.
   import type { Step } from '../addons/subagents';
 
-  let { steps, max = 6, dot = false, tall = 14 }: { steps: Step[]; max?: number; dot?: boolean; tall?: number } = $props();
+  let { steps, max = 6 }: { steps: Step[]; max?: number } = $props();
   // with more agents than fit, the first `max - 1` show and the last bar stands for the rest (its colour: the busiest)
   const shown = $derived.by(() => {
     if (steps.length <= max) return steps.map((s) => s.status);
@@ -15,7 +14,7 @@
   });
 </script>
 
-<span class="segs" class:dot aria-hidden="true" style="--tall:{tall}px">
+<span class="segs" aria-hidden="true">
   {#each shown as st, i (i)}<i class={st}></i>{/each}
 </span>
 
@@ -27,7 +26,7 @@
   }
   i {
     width: 5px;
-    height: var(--tall);
+    height: 14px;
     border-radius: 2px;
     background: var(--rule);
   }

@@ -5,11 +5,9 @@
   },
   "common": {
     "dayClock": "{d}d {hm}",
-    "appName": "pi-oven",
     "newSession": "New session",
     "openFolder": "Open folder",
     "searchSessions": "Search sessions",
-    "noSessions": "No sessions yet. Open a folder to start your first task.",
     "noMatch": "No matching sessions.",
     "running": "Working",
     "untitled": "Untitled session",
@@ -286,7 +284,7 @@
   "showcase": {
     "paths": {
       "label": "Project folder paths",
-      "hint": "Blurs folder names and paths (list, header, info panel) and turns paths in the chat and output into <project>."
+      "hint": "Hides folder names and paths (list, header, info panel) and turns paths in the chat and output into <project>."
     },
     "user": {
       "label": "User name and home folder",
@@ -294,23 +292,23 @@
     },
     "titles": {
       "label": "Session titles and first messages",
-      "hint": "Blurs session titles in the list and header, and message previews in the tree."
+      "hint": "Hides session titles in the list and header, and message previews in the tree."
     },
     "secrets": {
       "label": "Tokens, passwords, API keys",
-      "hint": "Hides tokens and keys found in the chat and token= values in addresses, and the values in the Pin tab."
+      "hint": "Hides tokens and keys found in the chat, token= values in addresses, and values in the Pin tab."
     },
     "hosts": {
       "label": "Server addresses and IPs",
-      "hint": "Turns hosts into server and IPs into •.•.•.•, and blurs addresses in Settings and Models."
+      "hint": "Turns hosts into server and IPs into •.•.•.•, and hides addresses in Settings and Models."
     },
     "files": {
       "label": "File names",
-      "hint": "Blurs file names in the explorer, editor tabs and the Git list."
+      "hint": "Hides file names in the explorer, editor tabs, and the Git list."
     },
     "chat": {
       "label": "Chat text",
-      "hint": "Blurs all message and answer text (the strongest setting)."
+      "hint": "Hides all message and answer text (the strongest setting)."
     },
     "sampleTitle": "Example session",
     "sampleWords": "example sample text"
@@ -459,6 +457,7 @@
     "rewindAsk": "Remove from here?",
     "rewindBody": "You continue in a new session without this message and what came after. The original session stays as it was.",
     "rewindConfirm": "Remove",
+    "exit": "exit {n}",
     "task": {
       "completed": "Done",
       "killed": "Stopped",
@@ -471,6 +470,9 @@
     "msgActions": "Message actions",
     "noRegenImages": "Messages with images cannot be regenerated",
     "answerActions": "Answer actions"
+  },
+  "diff": {
+    "label": "Changes"
   },
   "files": {
     "noFolder": "The folder does not exist.",
@@ -560,7 +562,6 @@
       "other": "{n} more lines below"
     },
     "edit": "Change {n}",
-    "rewritten": "The whole file was rewritten.",
     "noDiff": "No diff was recorded.",
     "fromDisk": "Changed on disk",
     "noPreview": "This file cannot be previewed.",
@@ -772,7 +773,11 @@
     "budget": "Token budget",
     "iterShort": "#{n}",
     "iter": "Iteration {n}",
-    "turns": "{n} auto turns",
+    "turns": {
+      "one": "{n} auto turn",
+      "other": "{n} auto turns"
+    },
+    "tok": "{n} tok",
     "safety": {
       "continuation_limit": "Paused after reaching the automatic continuation limit.",
       "no_progress": "Paused automatically because no progress was detected."
@@ -1043,10 +1048,10 @@
     "unsupported": {
       "resume": "Pick a session from the list on the left.",
       "fork": "Use \"Branch from here\" on a message.",
-      "tree": "The session tree command is not supported on the web yet.",
-      "settings": "Change these settings in pi in a terminal.",
-      "login": "Log in with pi in a terminal.",
-      "logout": "Log out with pi in a terminal.",
+      "tree": "Use \"Session tree\" from the header More menu or the session right-click menu.",
+      "settings": "Change settings from the Settings button at the bottom left, or in pi in a terminal.",
+      "login": "Sign in under Settings → Accounts & limits, or with pi in a terminal.",
+      "logout": "Remove the account under Settings → Accounts & limits, or log out with pi in a terminal.",
       "trust": "Decide project trust with pi in a terminal (or the server option --pi-arg=--approve).",
       "hotkeys": "Not applicable on the web.",
       "share": "Not supported on the web. Use /export."
@@ -1090,8 +1095,8 @@
       "one": "{n} limit reset credit",
       "other": "{n} limit reset credits"
     },
-    "pollName": "Ask ChatGPT directly",
-    "pollHint": "Without sending a message, asks ChatGPT what is left every 5 minutes while the page is open and whenever the limits are opened. When a limit is hit it asks at once and uses the exact reset time.",
+    "pollName": "Check plan limits directly",
+    "pollHint": "Without sending a message, the server checks what is left every 5 minutes, and whenever limits are opened or hit.",
     "creditModel": "Reset for the {model} model limit",
     "credit": {
       "5h": "Resets the 5-hour limit",
@@ -1137,15 +1142,19 @@
       "default": "Default",
       "lastPage": "LastPage",
       "defaultHint": "Serializes the conversation into text and summarizes it fresh. Best when using a separate compaction model or near the context limit.",
-      "lastPageHint": "Keeps the existing system prompt, tools, and messages prefix intact and appends one summary request to reuse KV and prompt caches. Falls back to default compaction if the window is tight or the call fails.",
+      "lastPageHint": "Keeps the exact system, tools, and conversation prefix intact and appends a summary request to reuse KV and prompt caches. Falls back to default compaction if the window is tight or unsupported.",
       "modelFallback": "A separate compaction model is set, so KV cache cannot be shared. Compaction will fall back to the default method."
     },
     "model": {
       "name": "Compaction model",
       "current": "The conversation's model",
-      "hint": "The model that writes the summary. Whichever model it is, compaction reads the conversation fresh. A cheaper model is that much cheaper, and another provider spends its own limit. If its window is too small, the default compaction runs."
+      "hint": "The model that writes the summary. Choosing a separate model reads the conversation fresh; a cheaper model costs less, and another provider spends its own limit. If its window is too small, the default compaction runs."
     },
-    "pct": {"d25": "Early, with plenty left", "d15": "Default", "d10": "Nearly used up"},
+    "pct": {
+      "d25": "Early, with plenty left",
+      "d15": "Default",
+      "d10": "Nearly used up"
+    },
     "limit": {
       "title": "When a limit is nearly used",
       "name": "Act near the limit",
@@ -1182,7 +1191,7 @@
     "title": "Plan limits",
     "hint": "When a plan limit (5-hour or weekly) stops the session, send the message below once it resets and carry on. Messages sent while the plan is used up are held and sent then too. Works for Claude and ChatGPT plans, and keeps going on the server with every window closed.",
     "textLabel": "Message to send",
-    "default": "계속해",
+    "default": "Continue",
     "now": "Send now",
     "gaveUp": "Zero-Waste: the limit was still hit after resetting, so it stopped.",
     "tipWindow": "Sent when the {window} limit resets at {clock}",
@@ -1279,7 +1288,7 @@
     "added": "Account added. The account in use has not changed.",
     "failed": "Could not sign in: {why}",
     "baton": "Another account of the same provider",
-    "batonHint": "When Zero-Waste meets a limit, it switches to another account of the same provider that has some left and goes on at once instead of waiting for the reset. Needs Zero-Waste on.",
+    "batonHint": "When a plan limit is hit, switches to another account of the same provider that has headroom left and goes on right away instead of waiting for the reset. Works even with Zero-Waste off.",
     "batonNotice": "Baton Touch · continuing on {who}",
     "cross": "Allow other providers",
     "crossHint": "When no account of the provider has anything left, switch to a model of one of the providers chosen below and go on.",

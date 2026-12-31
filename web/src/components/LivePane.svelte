@@ -4,7 +4,7 @@
   import { api, HttpError } from '../lib/api';
   import { app } from '../lib/app.svelte';
   import type { Chat } from '../lib/chat.svelte';
-  import { addedLines, countLines, draftCounts, editLines, gitLines, piLines, type Line } from '../lib/composing';
+  import { addedLines, draftCounts, editLines, gitLines, piLines, type Line } from '../lib/composing';
   import { isImage } from '../lib/editor.svelte';
   import { highlight } from '../lib/markdown';
   import { settings } from '../lib/settings.svelte';
@@ -71,7 +71,7 @@
       const a = addedLines(d.text, whole ? MAX : MAX / 2);
       return d.text ? [{ above: a.from, lines: d.append ? a.lines.map(({ k, x }) => ({ k, x })) : a.lines }] : [];
     }
-    if (disk) return read?.key === `${path}\n${disk.n}` || read?.key.startsWith(`${path}\n`) ? read!.parts : [];
+    if (disk) return read?.key.startsWith(`${path}\n`) ? read.parts : [];
     const list = change?.touches ?? [];
     const from = Math.max(0, list.length - MAX_TOUCHES);
     return list.slice(from).map((tc, i) => {
@@ -122,20 +122,22 @@
     return h;
   }
 
-  // ── streaming reveal per line while composing (same effects as main chat, chosen in Settings → Theme) ──
+  // ── streaming reveal per line while composing (computed in $effect, keeping template rendering pure) ──
   const reveals = new Map<string, { rev: Reveal; text: string; born: number }>();
   let revealScope = '';
   let seededScope = '';
+  let renderedLines = $state<Record<string, string>>({});
+
   $effect(() => {
-    const scope = draft?.phase === 'composing' && path ? `${path}\0${draft.id}` : '';
+    const composing = draft?.phase === 'composing';
+    const scope = composing && path ? `${path}\0${draft.id}` : '';
+    const fx = settings.liveFx;
     if (scope !== revealScope) {
       reveals.clear();
       revealScope = scope;
       seededScope = '';
     }
     if (scope && seededScope !== scope && parts.some((p) => p.lines.length > 0)) {
-      // If we switched onto a file that already has lines, mark those existing lines as already revealed
-      // so only newly arriving chunks animate.
       const total = parts.reduce((n, p) => n + p.lines.length, 0);
       if (total > 2) {
         parts.forEach((p, pi) => {
@@ -150,28 +152,55 @@
       }
       seededScope = scope;
     }
+    const nextMap: Record<string, string> = {};
+    const now = performance.now();
+    parts.forEach((p, pi) => {
+      p.lines.forEach((l, lj) => {
+        if (l.k === 'gap') return;
+        const lk = `${pi}:${p.above != null ? (l.n ?? lj) : lj}`;
+        const raw = showcase.text(l.x);
+        const html = paint(raw);
+        if (!composing || fx === 'none' || !raw) {
+          nextMap[lk] = html;
+          return;
+        }
+        let entry = reveals.get(lk);
+        if (!entry) {
+          entry = { rev: new Reveal(), text: raw, born: now };
+          reveals.set(lk, entry);
+          if (reveals.size > 600) {
+            const first = reveals.keys().next().value;
+            if (first !== undefined) reveals.delete(first);
+          }
+        } else if (entry.text !== raw) {
+          entry.text = raw;
+          entry.born = now;
+        } else if (now - entry.born >= FX_MS) {
+          nextMap[lk] = html;
+          return;
+        }
+        nextMap[lk] = entry.rev.apply(html);
+      });
+    });
+    renderedLines = nextMap;
   });
 
-  function renderLine(partIdx: number, lineKey: number, raw: string, composing: boolean): string {
-    const html = paint(raw);
-    if (!composing || settings.liveFx === 'none' || !raw) return html;
-    const lk = `${partIdx}:${lineKey}`;
-    const now = performance.now();
-    let entry = reveals.get(lk);
-    if (!entry) {
-      entry = { rev: new Reveal(), text: raw, born: now };
-      reveals.set(lk, entry);
-      if (reveals.size > 600) {
-        const first = reveals.keys().next().value;
-        if (first !== undefined) reveals.delete(first);
-      }
-    } else if (entry.text !== raw) {
-      entry.text = raw;
-      entry.born = now;
-    } else if (now - entry.born >= FX_MS) {
-      return html;
-    }
-    return entry.rev.apply(html);
+  // Passive scroll-intent listeners so touch/wheel scrolling is never main-thread blocked.
+  function passiveScrollIntent(node: HTMLElement) {
+    let startY = 0;
+    const onWheel = (e: WheelEvent) => { if (e.deltaY < 0) letGo(); };
+    const onStart = (e: TouchEvent) => { if (e.touches[0]) startY = e.touches[0].clientY; };
+    const onMove = (e: TouchEvent) => { if (e.touches[0] && e.touches[0].clientY > startY + 4) letGo(); };
+    node.addEventListener('wheel', onWheel, { passive: true });
+    node.addEventListener('touchstart', onStart, { passive: true });
+    node.addEventListener('touchmove', onMove, { passive: true });
+    return {
+      destroy() {
+        node.removeEventListener('wheel', onWheel);
+        node.removeEventListener('touchstart', onStart);
+        node.removeEventListener('touchmove', onMove);
+      },
+    };
   }
   // ── staying at the end of what is being written ─────────────────────────
   let code = $state<HTMLElement>();
@@ -193,7 +222,6 @@
     });
     return () => cancelAnimationFrame(go);
   });
-  let touchY = 0;
   const letGo = () => { if (draft) stuck = false; };
   function onScroll() {
     if (code && code.scrollTop + code.clientHeight >= code.scrollHeight - 4) stuck = true;
@@ -227,7 +255,7 @@
     <div class="win">
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
       <div class="code hl" data-priv="files" data-fx={settings.liveFx} class:dead={!!failed} tabindex="0" role="group" aria-label={baseName(path)} bind:this={code} onscroll={onScroll}
-        onwheel={(e) => { if (e.deltaY < 0) letGo(); }} ontouchstart={(e) => (touchY = e.touches[0].clientY)} ontouchmove={(e) => { if (e.touches[0].clientY > touchY + 4) letGo(); }}
+        use:passiveScrollIntent
         onkeydown={(e) => { if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) letGo(); }}>
         {#if failed?.text && !failed.declined}<p class="say bad">{showcase.text(failed.text)}</p>{/if}
         {#if note}<p class="say">{note}</p>{/if}
@@ -239,9 +267,9 @@
             {#if p.head}<p class="say">{p.head}</p>{/if}
             {#if p.above}<p class="say">{t('live.above', { n: p.above })}</p>{/if}
             {#each p.lines as l, j (p.above != null ? l.n ?? j : j)}
-              {@const lineKey = p.above != null ? (l.n ?? j) : j}
+              {@const lineKey = `${i}:${p.above != null ? (l.n ?? j) : j}`}
               {#if l.k === 'gap'}<div class="ln gap">⋯</div>
-              {:else}<div class="ln {l.k}"><span class="g" class:sign={l.n == null} aria-hidden="true">{l.n ?? (l.k === 'add' ? '+' : l.k === 'del' ? '−' : '')}</span><span class="x">{@html renderLine(i, lineKey, showcase.text(l.x), draft?.phase === 'composing')}{#if draft?.phase === 'composing' && i === parts.length - 1 && j === p.lines.length - 1}<i class="caret"></i>{/if}</span></div>{/if}
+              {:else}<div class="ln {l.k}"><span class="g" class:sign={l.n == null} aria-hidden="true">{l.n ?? (l.k === 'add' ? '+' : l.k === 'del' ? '−' : '')}</span><span class="x">{@html renderedLines[lineKey] ?? ''}{#if draft?.phase === 'composing' && i === parts.length - 1 && j === p.lines.length - 1}<i class="caret"></i>{/if}</span></div>{/if}
             {/each}
             {#if p.below}<p class="say">{t('live.below', { n: p.below })}</p>{/if}
           </div>
@@ -303,7 +331,7 @@
   .say.bad { color: var(--bad); }
   .caret { display: inline-block; width: 7px; height: 1.1em; margin-left: 1px; vertical-align: -2px; border-radius: 1px; background: var(--heat); }
   .jump {
-    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 2;
+    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: var(--z-sticky);
     display: inline-flex; align-items: center; gap: 6px; height: 32px; max-width: calc(100% - 20px); padding: 0 14px 0 10px;
     border: 1px solid var(--rule); border-radius: 999px; background: var(--raised); color: var(--ink); font-size: 13px; white-space: nowrap; overflow: hidden;
   }

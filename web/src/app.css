@@ -28,11 +28,22 @@
   color-scheme: dark;
 
   --font-ui: 'NxMaple', system-ui, -apple-system, 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', 'Segoe UI', sans-serif;
-  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SF Mono', Menlo, Consolas, 'NxMaple', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', monospace;
 
   --sidebar-w: 292px;
   --inspector-w: 280px;
   --measure: 46rem;
+  /* Shared z-index scale */
+  --z-sticky: 2;
+  --z-jump: 3;
+  --z-grip: 5;
+  --z-sheet: 20;
+  --z-drawer: 32;
+  --z-toast: 50;
+  --z-ring: 60;
+  --z-flight: 90;
+  --z-menu: 100;
+  --z-flash: 120;
 }
 :root[data-theme='light'] {
   --paper: #f4efea;
@@ -190,7 +201,7 @@ input[type='checkbox'].switch:focus-visible {
   width: 1px;
   height: 1px;
   overflow: hidden;
-  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
   white-space: nowrap;
 }
 code,
@@ -222,6 +233,8 @@ pre,
   border-radius: 8px;
   font-weight: 560;
   font-size: 13.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   color: var(--ink);
   border: 1px solid var(--rule);
   background: var(--raised);
@@ -298,18 +311,43 @@ pre,
   border: 1px solid var(--rule);
   background: var(--raised);
 }
+textarea.field {
+  height: auto;
+  padding: 8px 10px;
+}
+select.field {
+  appearance: none;
+  padding-right: 30px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  background-color: var(--raised);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--ink-3) 50%),
+    linear-gradient(135deg, var(--ink-3) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
+select.field option {
+  background: var(--raised);
+  color: var(--ink);
+}
 .field:focus-visible {
   outline-offset: 0;
   border-color: var(--accent);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
+  *:not(.spin),
   *::before,
   *::after {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
+  }
+  .spin {
+    animation-duration: 3s !important;
   }
 }
 

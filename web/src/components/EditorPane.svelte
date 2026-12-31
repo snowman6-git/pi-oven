@@ -104,10 +104,12 @@
       }
       const now = live ? view!.state.doc : e.state.doc;
       editors.setDirty(path, !now.eq(e.saved));
+      if (live && previewing) scheduleRender();
       return { result: 'applied', lines: m.changes.reduce((n, c) => n + Math.max(1, (c.insert.match(/\n/g)?.length ?? 0) + (c.insert && !c.insert.endsWith('\n') ? 1 : 0)), 0) };
     };
     return () => {
       alive = false;
+      clearTimeout(renderTimer);
       editors.applyRemote = null;
       view?.destroy();
       view = null;
@@ -131,7 +133,11 @@
     const c = cm!;
     const state = c.createState(d.base, c.indentFor(d.base), {
       onChange: (u) => {
-        if (u.docChanged) editors.setDirty(d.path, !u.state.doc.eq(entries.get(d)!.saved));
+        if (u.docChanged) {
+          const entry = entries.get(d);
+          if (entry) editors.setDirty(d.path, !u.state.doc.eq(entry.saved));
+          if (d === shown && previewing) scheduleRender();
+        }
         if ((u.docChanged || u.selectionSet) && d === shown) {
           const h = u.state.selection.main.head;
           const ln = u.state.doc.lineAt(h);
@@ -201,8 +207,13 @@
   function renderNow() {
     rendered = doc && view ? view.state.doc.toString() : '';
   }
+  function scheduleRender() {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(renderNow, 150);
+  }
   $effect(() => {
     if (!previewing) return;
+    doc?.path;
     doc?.version;
     untrack(renderNow);
   });
@@ -240,7 +251,7 @@
 
 <section class="pane" class:hidden={!visible} aria-hidden={!visible} aria-label={t('editor.label')}>
   {#if doc?.conflict === 'changed'}
-    <div class="banner warn" role="alert">
+    <div class="banner" role="alert">
       <span>{t('editor.changedOnDisk')}</span>
       <span class="acts">
         <button class="btn" type="button" onclick={() => editors.reload(doc.path)}>{t('editor.loadDisk')}</button>
@@ -248,7 +259,7 @@
       </span>
     </div>
   {:else if doc?.conflict === 'deleted'}
-    <div class="banner warn" role="alert">
+    <div class="banner" role="alert">
       <span>{t('editor.deleted')}</span>
       <span class="acts"><button class="btn" type="button" onclick={() => editors.save(doc.path, true)}>{t('editor.recreate')}</button></span>
     </div>
@@ -295,7 +306,7 @@
       <span class="path mono" title={showcase.tip('files', doc.path)} data-priv="files">{doc.path}</span>
       <span class="grow"></span>
       <span class="stat">{t('editor.pos', { line: pos.line, col: pos.col })}</span>
-      <span class="stat">{doc.eol === 'crlf' ? 'CRLF' : 'LF'}</span>
+      <span class="stat eol">{doc.eol === 'crlf' ? 'CRLF' : 'LF'}</span>
       {#if isMd}<button class="chip" type="button" aria-pressed={previewing} onclick={togglePreview}>{t('editor.preview')}</button>{/if}
       <button class="chip" type="button" aria-pressed={wrap} onclick={toggleWrap} title={t('editor.wrapHint')}>{t('editor.wrap')}</button>
       {@render fullBtn()}
@@ -376,7 +387,7 @@
     gap: 8px 16px;
     padding: 9px 16px;
     border-bottom: 1px solid var(--rule);
-    background: var(--heat-wash);
+    background: var(--accent-wash);
     color: var(--ink);
     font-size: 13.5px;
   }
@@ -439,7 +450,7 @@
   }
   @media (max-width: 720px) {
     .path,
-    .stat:nth-of-type(2) {
+    .stat.eol {
       display: none;
     }
   }

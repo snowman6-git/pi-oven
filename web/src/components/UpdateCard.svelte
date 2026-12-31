@@ -86,6 +86,9 @@
   .ut b {
     font-size: 13.5px;
     font-weight: 650;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .ut b.bad {
     color: var(--bad);
@@ -101,8 +104,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .ut span.mono {
     font-family: var(--font-mono);
     font-size: 11.5px;
   }

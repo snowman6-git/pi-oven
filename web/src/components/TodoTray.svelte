@@ -1,11 +1,13 @@
 <script lang="ts">
   import { ring } from '../lib/ring';
-  const ok = () => getComputedStyle(document.documentElement).getPropertyValue('--ok').trim() || 'currentColor';
   import { t as tr } from '../lib/i18n.svelte';
   import { headline, summarize, unfinished, type Task } from '../addons/todo';
   import { beep } from '../lib/notify';
+  import { showcase } from '../lib/showcase.svelte';
   import type { Chat } from '../lib/chat.svelte';
   import Icon from './Icon.svelte';
+
+  const ok = () => getComputedStyle(document.documentElement).getPropertyValue('--ok').trim() || 'currentColor';
 
   // The model's task list, just above the message box. Folded it is one line: a square for each task, what is
   // happening now, and how far along. Opened it is the whole list. It only tells; the model owns the list.
@@ -43,7 +45,8 @@
     if (!finished.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const all = s.allDone;
     requestAnimationFrame(() => {
-      if (all && tray && !document.hidden) {
+      if (!tray?.isConnected) return;
+      if (all && !document.hidden) {
         tray.animate(
           [{ transform: 'scale(1)' }, { transform: 'scale(1.035)', offset: 0.28 }, { transform: 'scale(0.988)', offset: 0.52 }, { transform: 'scale(1.01)', offset: 0.74 }, { transform: 'scale(1)' }],
           { duration: 700, easing: 'cubic-bezier(0.3, 1.4, 0.5, 1)' },
@@ -51,7 +54,7 @@
         ring(tray, ok(), 12, 700, 0.55);
       }
       for (const t of finished) {
-        for (const el of document.querySelectorAll<HTMLElement>(`[data-todo-seg="${t.id}"]`)) {
+        for (const el of tray.querySelectorAll<HTMLElement>(`[data-todo-seg="${t.id}"]`)) {
           el.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.7)', offset: 0.3 }, { transform: 'scale(0.9)', offset: 0.6 }, { transform: 'scale(1)' }], { duration: 640, easing: 'cubic-bezier(0.3, 1.4, 0.5, 1)' });
           ring(el, ok(), 8, 640, 0.6);
         }
@@ -77,7 +80,7 @@
         {:else}
           <span class="meter" aria-hidden="true"><i class="ok" style="width:{(s.done / s.total) * 100}%"></i><i class="now" style="width:{s.current?.status === 'in_progress' ? Math.max(3, 100 / s.total) : 0}%"></i></span>
         {/if}
-        {#if open}<b class="title">{tr('todo.title')}</b>{:else}<span class="hl">{headline(s)}</span>{/if}
+        {#if open}<b class="title">{tr('todo.title')}</b>{:else}<span class="hl" data-priv="chat">{showcase.text(headline(s))}</span>{/if}
         <span class="n">{s.done} / {s.total}</span>
         <span class="chev" class:down={open}><Icon name="up" size={14} /></span>
       </button>
@@ -87,12 +90,12 @@
       <ul id="todo-list" bind:this={list}>
         {#each s.tasks as t (t.id)}
           {@const wait = t.status === 'pending' ? unfinished(t, s.tasks) : []}
-          <li class="row {t.status}" class:blocked={wait.length > 0} data-now={t.status === 'in_progress'} title={t.description}>
+          <li class="row {t.status}" class:blocked={wait.length > 0} data-now={t.status === 'in_progress'} title={showcase.tip('chat', t.description)}>
             <span class="mark" role="img" aria-label={label(t)} data-todo-seg={t.id}>
               {#if t.status === 'completed'}<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>{/if}
             </span>
-            <span class="sj">{t.subject}</span>
-            {#if t.status === 'in_progress'}<span class="side now">{t.activeForm || tr('todo.inProgress')}</span>
+            <span class="sj" data-priv="chat">{showcase.text(t.subject)}</span>
+            {#if t.status === 'in_progress'}<span class="side now" data-priv="chat">{showcase.text(t.activeForm || tr('todo.inProgress'))}</span>
             {:else if wait.length}<span class="side">{tr('todo.after', { ids: wait.map((id) => `#${id}`).join(' ') })}</span>{/if}
           </li>
         {/each}
@@ -203,7 +206,6 @@
     color: var(--ink-3);
     opacity: 0;
   }
-  .todo:hover .x,
   .x:focus-visible {
     opacity: 1;
   }
@@ -211,6 +213,7 @@
     .x { opacity: 0.6; }
   }
   @media (hover: hover) {
+    .todo:hover .x { opacity: 1; }
     .x:hover { background: var(--rule); color: var(--ink); }
   }
   ul {
@@ -222,10 +225,6 @@
     max-height: min(35dvh, 320px);
     overflow-y: auto;
     overscroll-behavior: contain;
-    scrollbar-width: none;
-  }
-  ul::-webkit-scrollbar {
-    display: none;
   }
   .row {
     display: flex;

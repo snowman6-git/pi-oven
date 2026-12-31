@@ -6,8 +6,9 @@
   import type { DirListing } from '../lib/protocol';
   import { S } from '../lib/strings';
   import Icon from './Icon.svelte';
+  import Modal from './ui/Modal.svelte';
 
-  let dlg: HTMLDialogElement;
+  let dlg = $state<HTMLDialogElement>();
   let listing = $state<DirListing | null>(null);
   let hidden = $state(false);
   let error = $state<string | null>(null);
@@ -32,9 +33,6 @@
   }
 
   $effect(() => {
-    if (dlg && !dlg.open) dlg.showModal();
-    // Typing a path is optional; don't pop the on-screen keyboard just because the dialog opened.
-    (document.activeElement as HTMLElement | null)?.blur();
     untrack(() => void go(app.moveTarget?.cwd ?? app.chats.find((c) => c.runtime.id === app.currentId)?.runtime.cwd));
   });
 
@@ -74,7 +72,8 @@
   }
 </script>
 
-<dialog bind:this={dlg} onclose={close} aria-labelledby="fp-title">
+<!-- Typing a path is optional; blurOnOpen avoids popping the on-screen keyboard just because the dialog opened. -->
+<Modal bind:dialog={dlg} width="560px" fullscreenMobile blurOnOpen labelledby="fp-title" onclose={close}>
   <form method="dialog" class="box" onsubmit={(e) => e.preventDefault()}>
     <h2 id="fp-title">{app.moveTarget ? t('picker.moveTitle') : S.chooseFolder}</h2>
     <p class="help">{app.moveTarget ? t('picker.moveHelp') : S.chooseFolderHelp}</p>
@@ -83,7 +82,7 @@
       <button class="icon-btn" type="button" disabled={!listing?.parent} aria-label={S.parentFolder} title={S.parentFolder} onclick={() => listing?.parent && go(listing.parent)}>
         <Icon name="up" />
       </button>
-      <input class="field mono" bind:value={manual} aria-label={t('picker.path')} spellcheck="false"
+      <input class="field mono" data-priv="paths" bind:value={manual} aria-label={t('picker.path')} spellcheck="false"
         onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void go(manual); } }} />
       <button class="icon-btn" type="button" disabled={!listing} aria-label={t('picker.newFolder')} title={t('picker.newFolder')} aria-expanded={newName != null} onclick={startNew}>
         <Icon name="folderPlus" />
@@ -105,7 +104,7 @@
 
     {#if error}<p class="err" role="alert">{error}</p>{/if}
 
-    <ul class="dirs">
+    <ul class="dirs" data-priv="paths">
       {#each listing?.entries ?? [] as d (d.path)}
         <li><button type="button" onclick={() => go(d.path)}><Icon name="folder" size={16} />{d.name}</button></li>
       {:else}
@@ -116,27 +115,15 @@
     <div class="foot">
       <label class="chk"><input type="checkbox" bind:checked={hidden} onchange={() => go(listing?.path)} />{S.showHidden}</label>
       <span class="grow"></span>
-      <button class="btn quiet" type="button" onclick={() => dlg.close()}>{S.cancel}</button>
+      <button class="btn quiet" type="button" onclick={() => dlg?.close()}>{S.cancel}</button>
       <button class="btn primary" type="button" disabled={!listing} onclick={start}>
         {app.moveTarget ? t('picker.moveHere') : S.startHere}{#if listing?.isGit}<span class="git">git</span>{/if}
       </button>
     </div>
   </form>
-</dialog>
+</Modal>
 
 <style>
-  dialog {
-    border: 1px solid var(--rule);
-    border-radius: 14px;
-    background: var(--raised);
-    color: var(--ink);
-    padding: 0;
-    width: min(560px, calc(100vw - 24px));
-    box-shadow: var(--shadow);
-  }
-  dialog::backdrop {
-    background: var(--scrim);
-  }
   .box {
     padding: 22px 22px 16px;
     display: grid;
@@ -208,20 +195,11 @@
     display: inline-flex;
     gap: 8px;
     align-items: center;
+    min-width: 0;
     font-size: 13.5px;
     color: var(--ink-2);
   }
   @media (max-width: 720px) {
-    dialog {
-      width: 100%;
-      max-width: none;
-      height: 100dvh;
-      max-height: none;
-      margin: 0;
-      border: 0;
-      border-radius: 0;
-      box-shadow: none;
-    }
     .box {
       display: flex;
       flex-direction: column;

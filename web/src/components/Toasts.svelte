@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Chat } from '../lib/chat.svelte';
+  import { showcase } from '../lib/showcase.svelte';
   import { S } from '../lib/strings';
   import Icon from './Icon.svelte';
   let { chat }: { chat: Chat } = $props();
@@ -8,7 +9,7 @@
 <div class="toasts" role="status" aria-live="polite">
   {#each chat.toasts as n (n.id)}
     <p class={n.level}>
-      <span class="txt">{n.text}</span>
+      <span class="txt" data-priv="chat">{showcase.text(n.text)}</span>
       <button class="x" type="button" aria-label={S.close} title={S.close} onclick={() => chat.dismissToast(n.id)}><Icon name="x" size={14} /></button>
     </p>
   {/each}
@@ -21,7 +22,7 @@
     bottom: 16px;
     display: grid;
     gap: 8px;
-    z-index: 50;
+    z-index: var(--z-toast);
     max-width: min(380px, calc(100vw - 32px));
   }
   /* the same surface as the menus and dialogs, with a small square that says how serious it is */
@@ -78,7 +79,6 @@
   }
   p.warning::before {
     background: var(--accent);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
   }
   p.error {
     border-color: color-mix(in srgb, var(--bad) 55%, var(--rule));

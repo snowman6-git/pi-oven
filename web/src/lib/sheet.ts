@@ -52,7 +52,12 @@ function boxHeight(node: Element): number {
  * `max-height` is lifted while it moves, or a list at its cap could not overshoot.
  */
 function heightTo(node: Element, from: number, to: number, ms: number, ease: (t: number) => number, closing = to < from): TransitionConfig {
-  if (reduced() || ms <= 0 || typeof (node as HTMLElement).animate !== 'function') return { duration: 0 };
+  const el = node as HTMLElement;
+  // Cancel any leftover fill:'forwards' shrink animation so quickly reopening a menu is never trapped at the collapsed height.
+  if (typeof el.getAnimations === 'function') {
+    for (const a of el.getAnimations()) a.cancel();
+  }
+  if (reduced() || ms <= 0 || typeof el.animate !== 'function') return { duration: 0 };
   const n = Math.max(2, Math.ceil((ms / 1000) * SAMPLES));
   const frames: Keyframe[] = [];
   for (let i = 0; i <= n; i++) {
@@ -60,7 +65,7 @@ function heightTo(node: Element, from: number, to: number, ms: number, ease: (t:
     frames.push({ offset: p, height: `${toward(from, to, ease(p))}px`, maxHeight: 'none', overflow: 'hidden' });
   }
   // closing keeps its last frame until Svelte removes the node; opening ends on the node's own height
-  (node as HTMLElement).animate(frames, { duration: ms, easing: 'linear', fill: closing ? 'forwards' : 'none' });
+  el.animate(frames, { duration: ms, easing: 'linear', fill: closing ? 'forwards' : 'none' });
   return { duration: ms };
 }
 

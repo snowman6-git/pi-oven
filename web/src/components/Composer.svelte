@@ -1,6 +1,7 @@
 <script lang="ts">
   import { grow, rise, shrink, sink } from '../lib/sheet';
   import { trackPopover } from '../lib/popover.svelte';
+  import { flightAnchor } from '../lib/flight.svelte';
   import { untrack } from 'svelte';
   import { t } from '../lib/i18n.svelte';
   import { app } from '../lib/app.svelte';
@@ -13,11 +14,11 @@
   import { S } from '../lib/strings';
   import BgChips from './BgChips.svelte';
   import ComposerMeta from './ComposerMeta.svelte';
+  import ComposerQueue from './ComposerQueue.svelte';
   import TodoTray from './TodoTray.svelte';
   import GoalTray from './GoalTray.svelte';
   import SubagentTray from './SubagentTray.svelte';
   import { settings } from '../lib/settings.svelte';
-  import { showcase } from '../lib/showcase.svelte';
   import { FILE_MIME } from '../lib/editor.svelte';
   import Icon from './Icon.svelte';
 
@@ -40,8 +41,15 @@
   $effect(() => {
     if (menu) return trackPopover(() => (menu = null));
   });
-  // A touch keyboard's Enter is the newline key (enterkeyhint=new-line on the textarea); sending is the button's job.
-  const coarse = matchMedia('(pointer: coarse)').matches;
+  // A touch keyboard's Enter is the newline key (`enterkeyhint="enter"` on touch, `"send"` on desktop); reactive for foldables/tablets.
+  let coarse = $state(matchMedia('(pointer: coarse)').matches);
+  $effect(() => {
+    const mq = matchMedia('(pointer: coarse)');
+    const sync = () => (coarse = mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  });
   const toggle = (m: Exclude<Menu, null>) => {
     menu = menu === m ? null : m;
   };
@@ -65,7 +73,6 @@
 
   const ctxChip = $derived(chat.editors.context);
   const canSend = $derived((text.trim().length > 0 || images.length > 0) && chat.link === 'open');
-  const queued = $derived(chat.queue.steering.length + chat.queue.followUp.length);
   // One line to start, growing with content up to 40% of the viewport. A change of line count glides (a short
   // height animation) instead of jumping, and the box's corners ease from the one-line capsule to a gentler curve
   // as it does (`tall`), so the shape never snaps.
@@ -206,6 +213,7 @@
   }
 
   // Where the message box is inside .dock: the menus below it are laid over it and grow up out of it.
+  // Coalesce ResizeObserver updates to 1 rAF and skip no-op sub-pixel jitter so textarea height animations don't churn Svelte state.
   let dockEl = $state<HTMLElement>();
   let boxEl = $state<HTMLElement>();
   let cx = $state({ left: 0, width: 0, bottom: 0, h: 48 });
@@ -213,37 +221,31 @@
     const dock = dockEl;
     const box = boxEl;
     if (!dock || !box) return;
+    let raf = 0;
     const measure = () => {
+      raf = 0;
       const d = dock.getBoundingClientRect();
       const b = box.getBoundingClientRect();
-      cx = { left: b.left - d.left, width: b.width, bottom: d.bottom - b.bottom, h: b.height };
+      const next = { left: b.left - d.left, width: b.width, bottom: d.bottom - b.bottom, h: b.height };
+      if (Math.abs(next.left - cx.left) >= 0.5 || Math.abs(next.width - cx.width) >= 0.5 || Math.abs(next.bottom - cx.bottom) >= 0.5 || Math.abs(next.h - cx.h) >= 0.5) {
+        cx = next;
+      }
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(measure);
     };
     measure();
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(schedule);
     ro.observe(dock);
     ro.observe(box);
-    return () => ro.disconnect();
+    return () => { ro.disconnect(); if (raf) cancelAnimationFrame(raf); };
   });
   const cxStyle = $derived(`--cx-left:${cx.left}px;--cx-width:${cx.width}px;--cx-bottom:${cx.bottom}px;--cx-h:${cx.h}px`);
 </script>
 
 <div class="dock" bind:this={dockEl} style={cxStyle}>
   <BgChips {chat} />
-
-  <!-- Messages waiting for the agent: a card of their own above the task list, so the list stays against the
-       message box and does not move when the queue comes and goes. -->
-  {#if queued}
-    <section class="queue" aria-label={S.queue}>
-      <span class="qhead"><Icon name="clock" size={13} />{S.queue} {queued}</span>
-      <ul>
-        {#each chat.queue.steering as q}<li><b>{S.steer}</b><span class="q" data-priv="chat">{showcase.text(q)}</span></li>{/each}
-        {#each chat.queue.followUp as q}<li><b>{S.followUp}</b><span class="q" data-priv="chat">{showcase.text(q)}</span></li>{/each}
-      </ul>
-      {#if chat.running}
-        <button class="now" type="button" title={S.sendNowHint} onclick={() => void chat.sendNow('')}><Icon name="now" size={14} />{S.sendNow}</button>
-      {/if}
-    </section>
-  {/if}
+  <ComposerQueue {chat} />
 
   <!-- autonomous goal bar (@narumitw/pi-goal) and task list sit right on the message box -->
   <GoalTray {chat} />
@@ -254,10 +256,10 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     bind:this={boxEl}
+    use:flightAnchor={{ flight: chat.flight, kind: 'composer' }}
     class="composer"
     class:veiled={(menu !== null && menu !== 'plus') || chat.sa.open}
     class:tall
-    class:hot={chat.running}
     class:dragging
     ondragover={(e) => { e.preventDefault(); dragging = true; }}
     ondragleave={() => (dragging = false)}
@@ -267,7 +269,7 @@
       <ul class="slash" role="listbox" aria-label={S.slashCommands} in:rise out:sink>
         {#each slash as c, i (c.name)}
           <li role="option" aria-selected={i === pick}>
-            <button type="button" class:on={i === pick} onmousedown={(e) => { e.preventDefault(); accept(i); }}>
+            <button type="button" class:on={i === pick} onmousedown={(e) => e.preventDefault()} onclick={() => accept(i)}>
               <span class="n mono">/{c.name}</span><span class="d">{c.description}</span>
             </button>
           </li>
@@ -290,7 +292,7 @@
     {/if}
 
     {#if images.length}
-      <div class="thumbs" in:rise out:sink>
+      <div class="thumbs" data-priv="chat" in:rise out:sink>
         {#each images as img, i}
           <div class="th">
             <img alt="" src={`data:${img.mimeType};base64,${img.data}`} />
@@ -316,13 +318,14 @@
       <textarea
         bind:this={area}
         bind:value={text}
+        data-priv="chat"
         {onkeydown}
         {onpaste}
         rows="1"
         placeholder={chat.running ? (app.narrow ? S.composerPlaceholderRunningShort : S.composerPlaceholderRunning) : S.composerPlaceholder}
         aria-label={t('composer.message')}
         spellcheck="false"
-        enterkeyhint="enter"
+        enterkeyhint={coarse ? 'enter' : 'send'}
       ></textarea>
 
       {#if chat.running && !canSend}
@@ -344,92 +347,16 @@
   .dock {
     padding: 0 24px 12px;
   }
-  .queue {
-    max-width: calc(var(--measure) + 74px);
-    margin: 0 auto 8px;
-    padding: 8px 8px 8px 14px;
-    border: 1px solid var(--rule);
-    border-radius: 10px;
-    background: var(--raised);
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: 'head now' 'list list';
-    align-items: center;
-    row-gap: 4px;
-    font-size: 13px;
-  }
-  .qhead {
-    grid-area: head;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--ink-3);
-    font-size: 12px;
-    font-weight: 600;
-  }
-  .queue ul {
-    grid-area: list;
-    list-style: none;
-    margin: 0;
-    padding: 0 6px 0 0;
-    display: grid;
-    gap: 2px;
-    /* four whole lines, then it scrolls (never a line cut in half) */
-    max-height: calc(4 * 20px + 3 * 2px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    scrollbar-width: none;
-  }
-  .queue ul::-webkit-scrollbar {
-    display: none;
-  }
-  .queue li {
-    display: flex;
-    gap: 8px;
-    line-height: 20px;
-    min-width: 0;
-    color: var(--ink);
-  }
-  .queue b {
-    flex: none;
-    color: var(--ink-3);
-    font-weight: 560;
-  }
-  .queue .q {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .queue .now {
-    grid-area: now;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 10px;
-    border-radius: 7px;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--accent);
-  }
-  @media (hover: hover) {
-    .queue .now:hover {
-      background: var(--accent-wash);
-    }
-  }
   .composer {
     max-width: calc(var(--measure) + 74px);
     margin-inline: auto;
-  }
-  .composer {
     position: relative;
     background: var(--raised);
     border: 1px solid var(--rule);
     --box-r: 16px;
     border-radius: var(--box-r);
     box-shadow: var(--shadow);
-    transition: border-color 0.2s, box-shadow 0.4s, border-radius 0.18s cubic-bezier(0.2, 0, 0, 1);
+    transition: border-color 0.2s, border-radius 0.18s cubic-bezier(0.2, 0, 0, 1);
   }
   /* a menu below is open over the box: when the box is taller than the menu (a long message), its top would show
      above the menu; the box has turned into the menu, so it is not drawn meanwhile */

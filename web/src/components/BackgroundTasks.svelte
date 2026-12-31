@@ -8,10 +8,11 @@
   import type { BgTask } from '../lib/protocol';
   import { compactNumber, duration } from '../lib/util';
   import Icon from './Icon.svelte';
+  import Modal from './ui/Modal.svelte';
 
   let { chat }: { chat: Chat } = $props();
 
-  let dlg: HTMLDialogElement;
+  let dlg = $state<HTMLDialogElement>();
   let tasks = $state<BgTask[]>([]);
   let loaded = $state(false);
   let error = $state<string | null>(null);
@@ -58,7 +59,6 @@
   // Live while the dialog is open: poll, and tick the elapsed time every second.
   $effect(() => {
     alive = true;
-    if (dlg && !dlg.open) dlg.showModal();
     void refresh();
     const poll = setInterval(() => void refresh(), 2000);
     const tick = setInterval(() => (now = Date.now()), 1000);
@@ -92,7 +92,7 @@
   }
 </script>
 
-<dialog bind:this={dlg} onclose={() => ((chat.bgOpen = false), (chat.bgFocus = null))} aria-labelledby="bg-title">
+<Modal bind:dialog={dlg} width="640px" maxHeight="min(720px, calc(100dvh - 24px))" fullscreenMobile labelledby="bg-title" onclose={() => ((chat.bgOpen = false), (chat.bgFocus = null))}>
   <div class="box">
     <header>
       <h2 id="bg-title">{tr('bg.title')}</h2>
@@ -100,7 +100,7 @@
         {#if finishedCount > 0}
           <button class="btn quiet" type="button" onclick={clearSeen} title={tr('bg.clearHint')}>{tr('bg.clear')}</button>
         {/if}
-        <button class="btn quiet" type="button" onclick={() => dlg.close()}>{S.close}</button>
+        <button class="btn quiet" type="button" onclick={() => dlg?.close()}>{S.close}</button>
       </div>
     </header>
 
@@ -138,22 +138,9 @@
       {/each}
     </ul>
   </div>
-</dialog>
+</Modal>
 
 <style>
-  dialog {
-    border: 1px solid var(--rule);
-    border-radius: 14px;
-    background: var(--raised);
-    color: var(--ink);
-    padding: 0;
-    width: min(640px, calc(100vw - 24px));
-    max-height: min(720px, calc(100dvh - 24px));
-    box-shadow: var(--shadow);
-  }
-  dialog::backdrop {
-    background: var(--scrim);
-  }
   .box {
     padding: 0 20px 20px;
     display: grid;
@@ -168,7 +155,7 @@
     top: 0;
     padding: 16px 0 6px;
     background: var(--raised);
-    z-index: 1;
+    z-index: var(--z-sticky);
   }
   h2 {
     margin: 0;
@@ -299,16 +286,6 @@
     font-size: 12.5px;
   }
   @media (max-width: 720px) {
-    dialog {
-      width: 100%;
-      max-width: none;
-      height: 100dvh;
-      max-height: none;
-      margin: 0;
-      border: 0;
-      border-radius: 0;
-      box-shadow: none;
-    }
     .box {
       padding: 0 16px calc(20px + env(safe-area-inset-bottom));
     }

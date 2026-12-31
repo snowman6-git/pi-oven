@@ -18,8 +18,7 @@
   let { provider }: { provider?: string } = $props();
 
   $effect(() => {
-    limits.ensure();
-    void limits.refresh(true); // looking at the cards: ask now
+    limits.view();
   });
 
   /** The plan shown as in use: follows `provider`, but only once the swap has run. */
@@ -81,7 +80,7 @@
     return { f, line, ring, meters, words };
   }
   const itemsOf = (p: NonNullable<ReturnType<typeof parts>>): Item[] =>
-    p.ring ? p.meters.map((m) => ({ arc: arcPoints(p.ring!, m.dataset.side as 'short' | 'long'), bar: barPoints(m), left: Number(m.dataset.left) })) : [];
+    p.ring ? p.meters.map((m) => ({ arc: arcPoints(p.ring!, m.dataset.side as 'short' | 'long'), bar: barPoints(m), left: Number(m.dataset.left), level: m.dataset.level })) : [];
 
   async function expand(id: string) {
     const p0 = parts(id);
@@ -203,7 +202,7 @@
     const drains = bars.map((b, i) => b.animate([{ transform: b.style.transform }, { transform: 'scaleX(0)' }], { duration: 260, delay: i * 50, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }));
     await Promise.all(drains.map((a) => a.finished.catch(() => {})));
     // the new account's numbers: wait for them a little (the switch asks for them)
-    for (let i = 0; i < 25 && limits.items[p]?.account?.id === before; i++) await new Promise((r) => setTimeout(r, 120));
+    for (let i = 0; i < 25 && folds[p]?.isConnected && limits.items[p]?.account?.id === before; i++) await new Promise((r) => setTimeout(r, 120));
     await tick();
     const now = [...(folds[p]?.querySelectorAll<HTMLElement>('.meter > i') ?? [])];
     drains.forEach((a) => a.cancel());
@@ -249,7 +248,7 @@
                   <span class="num">{t('limits.leftPct', { n: Math.round(w.left) })}</span>
                 </div>
                 <div class="meter" role="meter" aria-valuenow={Math.round(w.left)} aria-valuemin="0" aria-valuemax="100" aria-label="{providerName(l.provider)} {windowName(w.minutes)}"
-                  data-side={w === short ? 'short' : 'long'} data-left={w.left / 100}>
+                  data-side={w === short ? 'short' : 'long'} data-left={w.left / 100} data-level={w.level}>
                   <i class={w.level} style="transform:scaleX({w.left / 100})"></i>
                 </div>
                 {#if w.resetAt != null}<small>{resetText(w)}</small>{/if}
@@ -466,7 +465,7 @@
     width: 100vw;
     height: 100vh;
     pointer-events: none;
-    z-index: 50;
+    z-index: var(--z-toast);
     overflow: visible;
   }
   :global(.unroll-stage polyline) {
@@ -479,6 +478,12 @@
   }
   :global(.unroll-stage .arc) {
     stroke: var(--accent);
+  }
+  :global(.unroll-stage .arc.warm) {
+    stroke: var(--heat);
+  }
+  :global(.unroll-stage .arc.full) {
+    stroke: var(--bad);
   }
   @media (prefers-reduced-motion: reduce) {
     .meter i,

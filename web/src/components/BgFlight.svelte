@@ -1,7 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { ring } from '../lib/ring';
-  import { tick } from 'svelte';
   import type { Chat } from '../lib/chat.svelte';
   import { beep, type Beep } from '../lib/notify';
 
@@ -9,8 +8,10 @@
   let layer: HTMLElement;
 
   type P = { x: number; y: number };
-  const TOTAL = 880;          // ms from pop to landing
+  const TOTAL = 820;          // ms from pop to landing
   const POP = 0.24;           // share of the time spent popping out of the tool row
+  const CELEBRATE_MS = 350;   // crisp celebration pop before return flight (A4)
+  const HANDOFF_GUARD_MS = 8000;
 
   const ease = {
     outBack: (t: number) => { const c = 1.9; return 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2; },
@@ -21,80 +22,98 @@
     y: (1 - t) ** 2 * a.y + 2 * (1 - t) * t * c.y + t * t * b.y,
   });
   const mid = (r: DOMRect): P => ({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
-
-  /** Where the task started: the dot in its tool row, or the bottom of the conversation if that row is out of view. */
-  function source(toolId: string): P | null {
-    const scroller = document.querySelector('.scroller')?.getBoundingClientRect();
-    const dot = document.querySelector(`[data-tool="${CSS.escape(toolId)}"] .dot`)?.getBoundingClientRect();
-    if (dot && scroller && dot.bottom > scroller.top && dot.top < scroller.bottom) return mid(dot);
-    return scroller ? { x: scroller.left + scroller.width / 2, y: scroller.bottom - 24 } : null;
-  }
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
   const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-  // Each sound plays on the moment it belongs to (the orb appearing, the card landing, the ending, the bubble),
-  // not when the state changed, so what is heard matches what is seen. Only while this conversation is in view.
-  const sound = (kind: Beep) => { if (chat.chatVisible && !document.hidden) beep(kind); };
+  const visible = () => alive && chat.chatVisible && !document.hidden;
+  const canAnimate = () => visible() && !!layer && !calm();
+  const sound = (kind: Beep) => { if (visible()) beep(kind); };
 
-  /** Where it lands: that task's own chip; with more than fit, the circle that stacks the rest. */
-  function chipOf(taskId: string | null): HTMLElement | null {
-    return taskId ? document.querySelector(`[data-bg-chip="${CSS.escape(taskId)}"]`) : null;
+  const flight = $derived(chat.flight);
+  const sa = $derived(chat.sa);
+
+  // ── Per-session anchor lookups (zero global document.querySelector collisions) ──
+  const scrollerRect = () => flight.get('scroller')?.getBoundingClientRect() ?? null;
+  const composerRect = () => flight.get('composer')?.getBoundingClientRect() ?? null;
+  const toolEl = (toolId: string) => (toolId ? flight.get('tool', toolId) : null);
+  const bgChipOf = (taskId: string | null) => (taskId ? flight.get('bg-chip', taskId) : null);
+  const bgStackOf = () => flight.get('bg-stack');
+  const bgHome = (taskId: string | null) => bgChipOf(taskId) ?? (taskId ? bgStackOf() : null);
+  const saChipOf = (id: string) => flight.get('sa-chip', id);
+  const saHome = (id: string) => saChipOf(id) ?? flight.get('sa-group') ?? flight.get('sa-tray');
+
+  function sourcePoint(toolId: string): P | null {
+    const sc = scrollerRect();
+    const dot = toolEl(toolId)?.querySelector('.dot')?.getBoundingClientRect();
+    if (dot && dot.width && sc && dot.bottom > sc.top && dot.top < sc.bottom) return mid(dot);
+    return sc ? { x: sc.left + sc.width / 2, y: sc.bottom - 24 } : null;
   }
-  const stackOf = () => document.querySelector<HTMLElement>('[data-bg-stack]');
-  /** The element this task lands on, if it is drawn yet. */
-  const home = (taskId: string | null) => chipOf(taskId) ?? (taskId && !chipOf(taskId) ? stackOf() : null);
-  function target(taskId: string | null): P | null {
-    const el = home(taskId);
-    const dot = (el?.matches('[data-bg-stack]') ? el : el?.querySelector('.dot'))?.getBoundingClientRect();
+
+  function bgTarget(taskId: string | null): P | null {
+    const el = bgHome(taskId);
+    const dot = (el === bgStackOf() ? el : el?.querySelector('.dot'))?.getBoundingClientRect();
     if (dot && dot.width) return mid(dot);
-    const c = document.querySelector('.composer')?.getBoundingClientRect();
-    return c ? { x: c.left + 19, y: c.top - 8 - 15 } : null;
+    const c = composerRect();
+    return c ? { x: c.left + 19, y: c.top - 23 } : null;
   }
 
-  /** The chip appears with a pop of its own (or the circle gives a nudge as another task is stacked on it). */
-  function land(taskId: string | null) {
-    if (taskId) chat.bgLanding = chat.bgLanding.filter((x) => x !== taskId);
-    const el = home(taskId);
-    if (el) sound('bg-card');
-    if (!el || calm()) return;
-    el.animate(
-      el.matches('[data-bg-stack]')
-        ? [{ transform: 'scale(1)' }, { transform: 'scale(1.3)', offset: 0.4 }, { transform: 'scale(0.94)', offset: 0.7 }, { transform: 'scale(1)' }]
-        : [{ transform: 'scale(0.55)', opacity: 0 }, { transform: 'scale(1.14)', opacity: 1, offset: 0.55 }, { transform: 'scale(1)', opacity: 1 }],
-      { duration: 520, easing: 'cubic-bezier(0.3, 1.5, 0.5, 1)' },
-    );
+  function saTarget(id: string): P | null {
+    const el = saHome(id);
+    const r = (el?.querySelector('.dot') ?? el)?.getBoundingClientRect();
+    if (r && r.width) return mid(r);
+    const c = composerRect();
+    return c ? { x: c.left + 28, y: c.top - 23 } : null;
   }
 
-  /** A task ended: its chip boings, with a ring that spreads in the colour of the outcome. */
-  function celebrate(id: string, status: string) {
-    const chip = chipOf(id);
-    if (!chip || calm() || document.hidden) return;
-    const css = getComputedStyle(document.documentElement);
-    const tone = (status === 'completed' ? css.getPropertyValue('--ok') : css.getPropertyValue('--bad')).trim() || 'currentColor';
-    chip.animate(
-      [
-        { transform: 'scale(1)' },
-        { transform: 'scale(1.22)', offset: 0.28 },
-        { transform: 'scale(0.94)', offset: 0.52 },
-        { transform: 'scale(1.06)', offset: 0.74 },
-        { transform: 'scale(1)' },
-      ],
-      { duration: 700, easing: 'cubic-bezier(0.3, 1.4, 0.5, 1)' },
-    );
-    ring(chip, tone, 12, 700, 0.6);
+  /** Wait up to 2 animation frames for a freshly rendered notice element to register & lay out. */
+  async function waitForNode(lookup: () => HTMLElement | null): Promise<HTMLElement | null> {
+    await tick();
+    for (let i = 0; i < 3; i++) {
+      if (!alive) return null;
+      const el = lookup();
+      if (el && el.getBoundingClientRect().width > 0) return el;
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+    }
+    return lookup();
   }
 
-  /** An ember from one point to another: pops up out of its start, then arcs down to where `to()` says (asked each frame, so a target that moves is followed). Resolves when it arrives. */
+  /** Clamp a chat target point to the visible .scroller viewport edge when scrolled up (A4). */
+  function chatDestPoint(lookup: () => HTMLElement | null, centerDot = false): P | null {
+    const sc = scrollerRect();
+    const r = lookup()?.getBoundingClientRect();
+    if (r && r.width) {
+      const rawX = centerDot ? r.left + r.width / 2 : r.left + 20;
+      const rawY = r.top + r.height / 2;
+      if (sc && sc.width && sc.height) {
+        return {
+          x: clamp(rawX, sc.left + 20, sc.right - 20),
+          y: clamp(rawY, sc.top + 22, sc.bottom - 22),
+        };
+      }
+      return { x: rawX, y: rawY };
+    }
+    if (sc && sc.width && sc.height) {
+      return { x: sc.left + Math.min(80, sc.width / 2), y: sc.bottom - 22 };
+    }
+    return null;
+  }
+
+  /** An ember arcing from `from` to `to()` (queried each frame), clamped strictly inside the viewport. */
   function ember(from: P, to: () => P | null, total: number, rise: number): Promise<void> {
     return new Promise((done) => {
       const first = to();
-      if (!first || !alive || !layer) return done();
+      if (!first || !canAnimate()) return done();
       const el = document.createElement('div');
       el.className = 'ember';
       layer.append(el);
       el.style.transform = `translate(${from.x - 4}px, ${from.y - 4}px)`;
-      const popAt: P = { x: from.x + (first.x - from.x) * 0.05 - 10, y: from.y - rise };
+      const pad = 18;
+      const popAt: P = {
+        x: clamp(from.x + (first.x - from.x) * 0.05 - 10, pad, Math.max(pad, window.innerWidth - pad)),
+        y: clamp(from.y - rise, pad, Math.max(pad, window.innerHeight - pad)),
+      };
       const t0 = performance.now();
-      let lastTrail: P | null = null;     // where the last spark was left: sparks follow distance, not the clock, so the trail is even at any frame rate
+      let lastTrail: P | null = null;
 
       const trail = (p: P, size: number) => {
         if (!alive || !layer) return;
@@ -106,20 +125,24 @@
       };
 
       const frame = (now: number) => {
-        if (!alive || !layer) { el.remove(); return done(); }
+        if (!alive || !layer || !chat.chatVisible || document.hidden) { el.remove(); return done(); }
         const end = to();
-        const k = Math.max(0, Math.min(1, (now - t0) / total));   // rAF's timestamp can be a hair older than t0
+        const k = Math.max(0, Math.min(1, (now - t0) / total));
         if (!end) { el.remove(); return done(); }
 
         let pos: P, scale: number;
-        if (k < POP) {                                   // out of its start: up and growing
+        if (k < POP) {
           const u = ease.outBack(k / POP);
           pos = { x: from.x + (popAt.x - from.x) * u, y: from.y + (popAt.y - from.y) * u };
           scale = 1 + 1.3 * u;
-        } else {                                         // an arc down to the target, shrinking back to dot size
+        } else {
           const u = ease.inOut((k - POP) / (1 - POP));
-          const c: P = { x: Math.max(popAt.x, end.x) + 70, y: (popAt.y + end.y) / 2 - 30 };
-          pos = bez(popAt, c, end, u);
+          const maxRight = Math.max(pad, window.innerWidth - pad);
+          const rawCx = Math.max(popAt.x, end.x) + 64;
+          // Curve right when there is room; otherwise curve inward left so narrow phones never clip the arc.
+          const cx = rawCx <= maxRight ? rawCx : clamp(Math.min(popAt.x, end.x) - 56, pad, maxRight);
+          const cy = clamp((popAt.y + end.y) / 2 - 28, pad, Math.max(pad, window.innerHeight - pad));
+          pos = bez(popAt, { x: cx, y: cy }, end, u);
           scale = 2.3 - 1.3 * u;
         }
         el.style.transform = `translate(${pos.x - 4}px, ${pos.y - 4}px) scale(${scale})`;
@@ -127,7 +150,6 @@
           const size = 5 + 3 * Math.min(1, scale - 1);
           if (!lastTrail) { lastTrail = pos; trail(pos, size); }
           else {
-            // one spark per ~7px travelled, spread along the way (a fast frame leaves two, not a gap)
             const dx = pos.x - lastTrail.x, dy = pos.y - lastTrail.y, dist = Math.hypot(dx, dy);
             const n = Math.min(3, Math.floor(dist / 7));
             for (let i = 1; i <= n; i++) trail({ x: lastTrail.x + (dx * i) / n, y: lastTrail.y + (dy * i) / n }, size);
@@ -142,24 +164,13 @@
     });
   }
 
-  /** A new task: from its row in the conversation to its own chip. */
-  function fly(toolId: string, taskId: string | null, total = TOTAL): Promise<void> {
-    const from = source(toolId);
-    if (!from || !target(taskId) || calm() || document.hidden) {
-      land(taskId);
-      return Promise.resolve();
-    }
-    sound('bg-start');
-    return ember(from, () => target(taskId), total, 40).then(() => land(taskId));
-  }
-
-  /** Run a change to the row and slide everything that stays to its new place, instead of jumping. */
+  /** FLIP-reflow sibling chips belonging strictly to this Chat session. */
   async function reflow(change: () => void) {
-    const sel = '[data-bg-chip], [data-bg-stack], [data-bg-tray], [data-sa-chip], [data-sa-group], [data-sa-tray]';
-    const before = new Map([...document.querySelectorAll<HTMLElement>(sel)].map((e) => [e, e.getBoundingClientRect()]));
+    const targets = flight.reflowTargets();
+    const before = new Map(targets.map((e) => [e, e.getBoundingClientRect()]));
     change();
     await tick();
-    if (calm()) return;
+    if (!canAnimate()) return;
     for (const [el, was] of before) {
       if (!el.isConnected) continue;
       const now = el.getBoundingClientRect();
@@ -169,255 +180,253 @@
     }
   }
 
-  /** A task ended and pi's notice for it has reached the conversation: the chip collapses into its own dot, the dot
-      flies to the notice bubble, and the bubble appears where it lands. The chip leaves the row the moment it collapses,
-      so the others close up at once. */
-  async function handoff(id: string): Promise<void> {
-    await tick();
-    const chip = chipOf(id);
-    const stack = !chip ? stackOf() : null;
-    const rect = chip?.getBoundingClientRect();
-    const dot = chip?.querySelector('.dot')?.getBoundingClientRect();
-    const stackRect = stack?.getBoundingClientRect();
-    const bubble = () => document.querySelector<HTMLElement>(`[data-task-notice="${CSS.escape(id)}"]`);
-    // the bubble may be out of view (scrolled up): the ember then heads for the edge of the conversation nearest to it
-    const at = (): P | null => {
-      const r = bubble()?.getBoundingClientRect();
-      if (!r || !r.width) return null;
-      const sc = document.querySelector('.scroller')?.getBoundingClientRect();
-      const y = sc ? Math.min(Math.max(r.top + r.height / 2, sc.top + 22), sc.bottom - 22) : r.top + r.height / 2;
-      return { x: r.left + 20, y };
-    };
-    const arrive = () => {
-      if (bubble()) sound('bg-bubble');
-      chat.landed(id);
-      requestAnimationFrame(() => {
-        if (calm()) return;
-        bubble()?.animate(
-          [{ transform: 'scale(0.6)', opacity: 0 }, { transform: 'scale(1.06)', opacity: 1, offset: 0.55 }, { transform: 'scale(1)', opacity: 1 }],
-          { duration: 520, easing: 'cubic-bezier(0.3, 1.5, 0.5, 1)' },
-        );
-      });
-    };
-    const from = dot ? mid(dot) : stackRect && stackRect.width ? mid(stackRect) : null;
-    if (!alive || !layer || !from || !at() || calm() || document.hidden) return arrive();
-    if (chip && rect) {
-      const ghost = chip.cloneNode(true) as HTMLElement;
-      ghost.removeAttribute('data-bg-chip');
-      ghost.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;margin:0;pointer-events:none;transform-origin:${from.x - rect.left}px ${from.y - rect.top}px`;
-      layer.append(ghost);
-      await reflow(() => chat.dismissBg(id));
-      const collapse = ghost.animate([{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(0.06)', opacity: 0 }], { duration: 200, easing: 'ease-in', fill: 'forwards' });
-      await collapse.finished.catch(() => {});
-      ghost.remove();
-    } else {
-      await reflow(() => chat.dismissBg(id));
-    }
-    await ember(from, at, 650, 26);
-    arrive();
+  function landChip(el: HTMLElement | null, isStackOrTray: boolean) {
+    if (el) sound('bg-card');
+    if (!el || !canAnimate()) return;
+    el.animate(
+      isStackOrTray
+        ? [{ transform: 'scale(1)' }, { transform: 'scale(1.16)', offset: 0.4 }, { transform: 'scale(0.96)', offset: 0.7 }, { transform: 'scale(1)' }]
+        : [{ transform: 'scale(0.55)', opacity: 0 }, { transform: 'scale(1.14)', opacity: 1, offset: 0.55 }, { transform: 'scale(1)', opacity: 1 }],
+      { duration: 480, easing: 'cubic-bezier(0.3, 1.5, 0.5, 1)' },
+    );
   }
 
-  // Launches fly one after another, each to the chip of its own task, so two never sit on top of each other.
-  // With a long line waiting (a script starting ten at once) each trip gets shorter rather than skipped,
-  // so the row still fills from the left, in order.
-  let alive = true;
-  const queue: { toolId: string; taskId: string | null }[] = [];
-  let flying = false;
-  async function drain() {
-    if (flying || !alive) return;
-    flying = true;
+  async function runLaunch(kind: 'bg' | 'sa', toolId: string, taskId: string | null, total: number) {
+    await tick();
+    const finish = () => {
+      if (kind === 'bg') {
+        if (taskId) chat.bgLanding = chat.bgLanding.filter((x) => x !== taskId);
+        const el = bgHome(taskId);
+        landChip(el, !!el && el === bgStackOf());
+      } else {
+        sa.landing = sa.landing.filter((x) => x !== toolId);
+        const el = saHome(toolId);
+        landChip(el, !!el && el !== saChipOf(toolId));
+      }
+    };
+    const from = sourcePoint(toolId);
+    const getTo = kind === 'bg' ? () => bgTarget(taskId) : () => saTarget(toolId);
+    if (!from || !getTo() || !canAnimate()) {
+      finish();
+      return;
+    }
+    sound('bg-start');
+    await ember(from, getTo, total, 40);
+    finish();
+  }
+
+  async function runCelebrate(kind: 'bg' | 'sa', id: string, status: string) {
+    await tick();
+    const el = kind === 'bg' ? bgChipOf(id) : saHome(id);
+    if (!el || !canAnimate()) return;
+    const ok = kind === 'bg' ? status === 'completed' : status === 'done';
+    if (kind === 'bg' || el === saChipOf(id)) sound(ok ? 'bg-done' : 'bg-stop');
+    const css = getComputedStyle(document.documentElement);
+    const tone = (ok ? css.getPropertyValue('--ok') : css.getPropertyValue('--bad')).trim() || 'currentColor';
+    const isTray = kind === 'sa' && el === flight.get('sa-tray');
+    ring(el, tone, 12, CELEBRATE_MS + 180, isTray ? 0.55 : 0.6);
+    const anim = el.animate(
+      isTray
+        ? [{ transform: 'scale(1)' }, { transform: 'scale(1.035)', offset: 0.38 }, { transform: 'scale(0.99)', offset: 0.72 }, { transform: 'scale(1)' }]
+        : [{ transform: 'scale(1)' }, { transform: 'scale(1.2)', offset: 0.35 }, { transform: 'scale(0.95)', offset: 0.68 }, { transform: 'scale(1)' }],
+      { duration: CELEBRATE_MS, easing: 'cubic-bezier(0.3, 1.4, 0.5, 1)' },
+    );
+    await anim.finished.catch(() => {});
+  }
+
+  async function runHandoff(kind: 'bg' | 'sa', id: string, key: number | null) {
+    const destLookup =
+      kind === 'bg'
+        ? () => flight.get('task-notice', id)
+        : () => (key != null ? flight.get('sa-notice', String(key)) : toolEl(id)?.querySelector<HTMLElement>('.dot') ?? null);
+    const centerDot = kind === 'sa' && key == null;
+
+    let done = false;
+    const arrive = async () => {
+      if (done) return;
+      done = true;
+      clearTimeout(guard);
+      const targetEl = destLookup();
+      if (targetEl) sound('bg-bubble');
+      if (kind === 'bg') chat.landed(id);
+      else sa.landed(id, key);
+      // Wait for Svelte microtask to remove `.hold`, then attach animation synchronously BEFORE paint (zero 1-frame flash).
+      await tick();
+      const el = destLookup();
+      if (el && canAnimate()) {
+        el.animate(
+          [{ transform: 'scale(0.62)', opacity: 0 }, { transform: 'scale(1.06)', opacity: 1, offset: 0.55 }, { transform: 'scale(1)', opacity: 1 }],
+          { duration: 480, easing: 'cubic-bezier(0.3, 1.5, 0.5, 1)' },
+        );
+      }
+    };
+
+    // Start the 8s safety timeout when THIS flight actually begins (not when enqueued behind a burst).
+    const guard = setTimeout(() => void arrive(), HANDOFF_GUARD_MS);
+
     try {
-      while (queue.length && alive) {
-        const next = queue.shift()!;
-        await fly(next.toolId, next.taskId, Math.max(300, TOTAL - 90 * queue.length));
-        await new Promise((r) => setTimeout(r, 90)); // a beat between chips, so they read as one after another
+      await waitForNode(destLookup);
+      const chip = kind === 'bg' ? bgChipOf(id) : saChipOf(id);
+      const from = kind === 'bg'
+        ? (() => {
+            const dot = chip?.querySelector('.dot')?.getBoundingClientRect();
+            if (dot && dot.width) return mid(dot);
+            const st = bgStackOf()?.getBoundingClientRect();
+            return st && st.width ? mid(st) : null;
+          })()
+        : saTarget(id);
+      const destPoint = chatDestPoint(destLookup, centerDot);
+      if (!canAnimate() || !from || !destPoint) {
+        await arrive();
+        return;
+      }
+      if (chip) {
+        const rect = chip.getBoundingClientRect();
+        const ghost = chip.cloneNode(true) as HTMLElement;
+        ghost.removeAttribute('data-bg-chip');
+        ghost.removeAttribute('data-sa-chip');
+        ghost.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;margin:0;pointer-events:none;transform-origin:${from.x - rect.left}px ${from.y - rect.top}px`;
+        layer.append(ghost);
+        await reflow(() => (kind === 'bg' ? chat.dismissBg(id) : sa.dismiss(id)));
+        const collapse = ghost.animate([{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(0.06)', opacity: 0 }], { duration: 180, easing: 'ease-in', fill: 'forwards' });
+        await collapse.finished.catch(() => {});
+        ghost.remove();
+      } else {
+        await reflow(() => (kind === 'bg' ? chat.dismissBg(id) : sa.dismiss(id)));
+      }
+      await ember(from, () => chatDestPoint(destLookup, centerDot), 600, 26);
+      await arrive();
+    } finally {
+      clearTimeout(guard);
+    }
+  }
+
+  // ── Unified serialized FlightCoordinator loop ──
+  type LaunchJob = { kind: 'bg' | 'sa'; toolId: string; taskId: string | null };
+  type CelebrateJob = { kind: 'bg' | 'sa'; id: string; status: string };
+  type HandoffJob = { kind: 'bg' | 'sa'; id: string; key: number | null };
+
+  let alive = true;
+  let running = false;
+  const launches: LaunchJob[] = [];
+  const celebrations: CelebrateJob[] = [];
+  const handoffs: HandoffJob[] = [];
+
+  function flushPendingHandoffs() {
+    launches.length = 0;
+    celebrations.length = 0;
+    for (const h of handoffs.splice(0)) {
+      if (h.kind === 'bg') chat.landed(h.id);
+      else sa.landed(h.id, h.key);
+    }
+  }
+
+  async function drain() {
+    if (running || !alive) return;
+    running = true;
+    try {
+      while (alive) {
+        if (launches.length) {
+          const job = launches.shift()!;
+          const speed = Math.max(280, TOTAL - 85 * launches.length);
+          await runLaunch(job.kind, job.toolId, job.taskId, speed);
+          if (launches.length && alive) await new Promise((r) => setTimeout(r, 80));
+          continue;
+        }
+        if (celebrations.length) {
+          const job = celebrations.shift()!;
+          await runCelebrate(job.kind, job.id, job.status);
+          continue;
+        }
+        if (handoffs.length) {
+          const job = handoffs.shift()!;
+          await runHandoff(job.kind, job.id, job.key);
+          continue;
+        }
+        break;
       }
     } finally {
-      flying = false;
+      running = false;
     }
   }
 
-  // where the effects are in each queue lives on the session (`chat.played`): this component is made again each time
-  // the session comes back on screen, and must not play its flights again. What was under way when it went (a chip
-  // still hidden for its ember, a bubble for its chip) has nothing to land it any more: shown as it is.
   onMount(() => {
+    chat.flight.mounted = true;
     const played = chat.played;
     const flown = new Set(chat.bgLaunches.filter((l) => l.n <= played.launch).map((l) => l.taskId));
     if (chat.bgLanding.some((id) => flown.has(id))) chat.bgLanding = chat.bgLanding.filter((id) => !flown.has(id));
-    for (const h of chat.bgHandoffs) if (h.n <= chat.played.handoff && chat.bgHandoffHold.includes(h.id)) chat.landed(h.id);
-    const saFlown = new Set(chat.sa.launches.filter((l) => l.n <= chat.played.saLaunch).map((l) => l.toolId));
-    if (chat.sa.landing.some((id) => saFlown.has(id))) chat.sa.landing = chat.sa.landing.filter((id) => !saFlown.has(id));
-    return () => { alive = false; };
+    for (const h of chat.bgHandoffs) if (h.n <= played.handoff && chat.bgHandoffHold.includes(h.id)) chat.landed(h.id);
+    const saFlown = new Set(sa.launches.filter((l) => l.n <= played.saLaunch).map((l) => l.toolId));
+    if (sa.landing.some((id) => saFlown.has(id))) sa.landing = sa.landing.filter((id) => !saFlown.has(id));
+    for (const h of sa.handoffs) if (h.n <= played.saHand && h.key != null && sa.hold.includes(h.key)) sa.landed(h.id, h.key);
+    return () => {
+      alive = false;
+      chat.flight.mounted = false;
+      flushPendingHandoffs();
+      chat.flushFlightVisuals();
+    };
   });
+
+  // Leaving the chat view (editor tab or full-file) suppresses flights/sounds and releases held bubbles immediately (A4).
+  $effect(() => {
+    if (!chat.chatVisible) {
+      flushPendingHandoffs();
+      chat.flushFlightVisuals();
+    }
+  });
+
   $effect(() => {
     for (const l of chat.bgLaunches) {
       if (l.n <= chat.played.launch) continue;
       chat.played.launch = l.n;
-      queue.push({ toolId: l.toolId, taskId: l.taskId });
+      launches.push({ kind: 'bg', toolId: l.toolId, taskId: l.taskId });
     }
     void drain();
   });
 
-  // Notices take their chips one at a time, after the launches have all arrived.
-  const handQueue: string[] = [];
-  let handing = false;
-  async function drainHandoffs() {
-    if (handing || !alive) return;
-    handing = true;
-    try {
-      while (handQueue.length && alive) {
-        while ((flying || queue.length) && alive) await new Promise((r) => setTimeout(r, 120));
-        if (!alive) break;
-        await handoff(handQueue.shift()!);
-      }
-    } finally {
-      handing = false;
+  $effect(() => {
+    for (const ev of chat.bgEvents) {
+      if (ev.n <= chat.played.event) continue;
+      chat.played.event = ev.n;
+      celebrations.push({ kind: 'bg', id: ev.id, status: ev.status });
     }
-  }
+    void drain();
+  });
+
   $effect(() => {
     for (const h of chat.bgHandoffs) {
       if (h.n <= chat.played.handoff) continue;
       chat.played.handoff = h.n;
-      handQueue.push(h.id);
+      handoffs.push({ kind: 'bg', id: h.id, key: null });
     }
-    void drainHandoffs();
+    void drain();
   });
 
-  // Endings: each pops its own chip. A chip still waiting for its ember pops when it has landed.
-  $effect(() => {
-    const events = chat.bgEvents;
-    for (const ev of events) {
-      if (ev.n <= chat.played.event) continue;
-      chat.played.event = ev.n;
-      const play = () => {
-        if (!alive) return;
-        if (chipOf(ev.id)) sound(ev.status === 'completed' ? 'bg-done' : 'bg-stop');
-        celebrate(ev.id, ev.status);
-      };
-      if (chat.bgLanding.includes(ev.id)) setTimeout(play, 900);
-      else requestAnimationFrame(play); // after the chip has taken its new colour
-    }
-  });
-
-  // ── subagent runs: the same flights, to and from their chip (or the folded chip, or the tray) ──────────────
-  const sa = $derived(chat.sa);
-  const saChip = (id: string) => document.querySelector<HTMLElement>(`[data-sa-chip="${CSS.escape(id)}"]`);
-  const saHome = (id: string) => saChip(id) ?? document.querySelector<HTMLElement>('[data-sa-group]') ?? document.querySelector<HTMLElement>('[data-sa-tray]');
-  function saTarget(id: string): P | null {
-    const el = saHome(id);
-    const r = (el?.querySelector('.dot') ?? el)?.getBoundingClientRect();
-    return r && r.width ? mid(r) : null;
-  }
-  function saLand(id: string) {
-    sa.landing = sa.landing.filter((x) => x !== id);
-    const el = saHome(id);
-    if (el) sound('bg-card');
-    if (!el || calm()) return;
-    el.animate(
-      saChip(id) === el
-        ? [{ transform: 'scale(0.55)', opacity: 0 }, { transform: 'scale(1.14)', opacity: 1, offset: 0.55 }, { transform: 'scale(1)', opacity: 1 }]
-        : [{ transform: 'scale(1)' }, { transform: 'scale(1.06)', offset: 0.4 }, { transform: 'scale(0.98)', offset: 0.7 }, { transform: 'scale(1)' }],
-      { duration: 520, easing: 'cubic-bezier(0.3, 1.5, 0.5, 1)' },
-    );
-  }
-  async function saFly(id: string) {
-    await tick();
-    const from = source(id);
-    if (!from || !saTarget(id) || calm() || document.hidden) return saLand(id);
-    await ember(from, () => saTarget(id), TOTAL, 40);
-    saLand(id);
-  }
-  function saCelebrate(id: string, state: string) {
-    const el = saHome(id);
-    if (!el || calm() || document.hidden) return;
-    if (el.matches('[data-sa-chip]')) sound(state === 'done' ? 'bg-done' : 'bg-stop');
-    const css = getComputedStyle(document.documentElement);
-    const tone = (state === 'done' ? css.getPropertyValue('--ok') : css.getPropertyValue('--bad')).trim() || 'currentColor';
-    const big = !el.matches('[data-sa-tray]');
-    el.animate(
-      big
-        ? [{ transform: 'scale(1)' }, { transform: 'scale(1.22)', offset: 0.28 }, { transform: 'scale(0.94)', offset: 0.52 }, { transform: 'scale(1.06)', offset: 0.74 }, { transform: 'scale(1)' }]
-        : [{ transform: 'scale(1)' }, { transform: 'scale(1.035)', offset: 0.28 }, { transform: 'scale(0.988)', offset: 0.52 }, { transform: 'scale(1)' }],
-      { duration: 700, easing: 'cubic-bezier(0.3, 1.4, 0.5, 1)' },
-    );
-    ring(el, tone, 12, 700, big ? 0.6 : 0.55);
-  }
-  /** A run ended and has somewhere to go in the conversation: its notice (`key`), or (foreground) its own tool row. */
-  async function saHandoff(id: string, key: number | null): Promise<void> {
-    await tick();
-    const dest = () =>
-      key != null ? document.querySelector<HTMLElement>(`[data-sa-notice="${key}"]`) : document.querySelector<HTMLElement>(`[data-tool="${CSS.escape(id)}"] .dot`);
-    const at = (): P | null => {
-      const r = dest()?.getBoundingClientRect();
-      if (!r || !r.width) return null;
-      const sc = document.querySelector('.scroller')?.getBoundingClientRect();
-      const x = key != null ? r.left + 20 : r.left + r.width / 2;
-      const y = sc ? Math.min(Math.max(r.top + r.height / 2, sc.top + 22), sc.bottom - 22) : r.top + r.height / 2;
-      return { x, y };
-    };
-    const arrive = () => {
-      if (dest()) sound('bg-bubble');
-      sa.landed(id, key);
-      requestAnimationFrame(() => {
-        if (calm()) return;
-        dest()?.animate(
-          [{ transform: 'scale(0.6)', opacity: 0 }, { transform: 'scale(1.06)', opacity: 1, offset: 0.55 }, { transform: 'scale(1)', opacity: 1 }],
-          { duration: 520, easing: 'cubic-bezier(0.3, 1.5, 0.5, 1)' },
-        );
-      });
-    };
-    const chip = saChip(id);
-    const from = saTarget(id);
-    if (!from || !at() || calm() || document.hidden) return arrive();
-    if (chip) {
-      // the chip itself collapses into its bars and leaves the row at once, so the others close up
-      const rect = chip.getBoundingClientRect();
-      const ghost = chip.cloneNode(true) as HTMLElement;
-      ghost.removeAttribute('data-sa-chip');
-      ghost.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;margin:0;pointer-events:none;transform-origin:${from.x - rect.left}px ${from.y - rect.top}px`;
-      layer.append(ghost);
-      await reflow(() => sa.dismiss(id));
-      const collapse = ghost.animate([{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(0.06)', opacity: 0 }], { duration: 200, easing: 'ease-in', fill: 'forwards' });
-      await collapse.finished.catch(() => {});
-      ghost.remove();
-    }
-    await ember(from, at, 650, 26);
-    arrive();
-  }
-
-  // one after another, after the background tasks' own launches, like theirs
-  let saBusy: Promise<void> = Promise.resolve();
-  const saThen = (job: () => Promise<void>) => {
-    saBusy = saBusy
-      .then(async () => {
-        while (alive && (flying || queue.length)) await new Promise((r) => setTimeout(r, 120));
-        if (!alive) return;
-        await job();
-      })
-      .catch(() => {});
-  };
   $effect(() => {
     for (const l of sa.launches) {
       if (l.n <= chat.played.saLaunch) continue;
       chat.played.saLaunch = l.n;
-      saThen(() => saFly(l.toolId));
+      launches.push({ kind: 'sa', toolId: l.toolId, taskId: null });
     }
+    void drain();
   });
+
   $effect(() => {
     for (const ev of sa.events) {
       if (ev.n <= chat.played.saEvent) continue;
       chat.played.saEvent = ev.n;
-      const play = () => { if (alive) saCelebrate(ev.id, ev.state); };
-      if (sa.landing.includes(ev.id)) setTimeout(play, 900);
-      else requestAnimationFrame(play);
+      celebrations.push({ kind: 'sa', id: ev.id, status: ev.state });
     }
+    void drain();
   });
+
   $effect(() => {
     for (const h of sa.handoffs) {
       if (h.n <= chat.played.saHand) continue;
       chat.played.saHand = h.n;
-      saThen(() => saHandoff(h.id, h.key));
+      handoffs.push({ kind: 'sa', id: h.id, key: h.key });
     }
+    void drain();
   });
 </script>
 
@@ -427,7 +436,7 @@
   .layer {
     position: fixed;
     inset: 0;
-    z-index: 90;
+    z-index: var(--z-flight);
     pointer-events: none;
     overflow: hidden;
     contain: strict;

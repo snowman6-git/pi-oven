@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from '../lib/i18n.svelte';
   import { app } from '../lib/app.svelte';
+  import { overlays } from '../lib/overlays.svelte';
   import { S } from '../lib/strings';
   import { compactNumber } from '../lib/util';
   import Icon from './Icon.svelte';
@@ -13,9 +14,9 @@
   let box = $state<HTMLElement>();
   let stage = $state<HTMLElement>();
   let i = $state(0);
-  $effect.pre(() => { i = start; });
-  const img = $derived(images[i]);
-  const bytes = $derived(Math.floor((img.data.length * 3) / 4) - (img.data.endsWith('==') ? 2 : img.data.endsWith('=') ? 1 : 0));
+  $effect.pre(() => { i = Math.max(0, Math.min(start, Math.max(0, images.length - 1))); });
+  const img = $derived(images[i] ?? images[0]);
+  const bytes = $derived(img ? Math.floor((img.data.length * 3) / 4) - (img.data.endsWith('==') ? 2 : img.data.endsWith('=') ? 1 : 0) : 0);
 
   let nat = $state<{ w: number; h: number } | null>(null);
   let broken = $state(false);
@@ -40,8 +41,15 @@
 
   $effect(() => { if (dlg && !dlg.open) dlg.showModal(); });
   $effect(() => {
+    if (full && !realFull) return overlays.track('viewer-full', () => (full = false));
+  });
+  $effect(() => {
     if (!stage) return;
-    const ro = new ResizeObserver(() => { view = { w: stage!.clientWidth - 24, h: stage!.clientHeight - 24 }; settle(); });
+    const ro = new ResizeObserver(() => {
+      if (!stage) return;
+      view = { w: stage.clientWidth - 24, h: stage.clientHeight - 24 };
+      settle();
+    });
     ro.observe(stage);
     return () => ro.disconnect();
   });
@@ -121,7 +129,10 @@
     const p = at(e);
     zoom(scale * Math.exp(-Math.max(-60, Math.min(60, e.deltaY)) * (e.ctrlKey ? 0.012 : 0.004)), p.px, p.py);
   }
-  const onWheel = (node: HTMLElement) => { node.addEventListener('wheel', wheel, { passive: false }); };
+  const onWheel = (node: HTMLElement) => {
+    node.addEventListener('wheel', wheel, { passive: false });
+    return { destroy: () => node.removeEventListener('wheel', wheel) };
+  };
 
   // the window, by its bar
   function grab(e: PointerEvent) {
@@ -135,10 +146,16 @@
       // the bar stays on the screen
       wy = Math.max(-my, Math.min(my + r.height - 60, m.clientY - oy));
     };
-    const up = () => { bar.removeEventListener('pointermove', mv); bar.removeEventListener('pointerup', up); bar.removeEventListener('pointercancel', up); };
+    const up = () => {
+      bar.removeEventListener('pointermove', mv);
+      bar.removeEventListener('pointerup', up);
+      bar.removeEventListener('pointercancel', up);
+      bar.removeEventListener('lostpointercapture', up);
+    };
     bar.addEventListener('pointermove', mv);
     bar.addEventListener('pointerup', up);
     bar.addEventListener('pointercancel', up);
+    bar.addEventListener('lostpointercapture', up);
   }
 
   async function toggleFull() {
@@ -162,7 +179,7 @@
     else if (e.key === '-') { zoom(scale / 1.25); done(); }
     else if (e.key === '0') { reset(); done(); }
     else if (e.key === 'f') { void toggleFull(); done(); }
-    else if (e.key.startsWith('Arrow') && (e.target as HTMLElement).closest?.('.stage')) {
+    else if (e.key.startsWith('Arrow') && !(e.target as HTMLElement).closest?.('input, textarea, select')) {
       const side = e.key === 'ArrowLeft' ? 1 : e.key === 'ArrowRight' ? -1 : 0;
       if (side && scale <= 1.05) go(-side);
       else { x += side * step; y += (e.key === 'ArrowUp' ? 1 : e.key === 'ArrowDown' ? -1 : 0) * step; settle(); }
@@ -193,7 +210,7 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div class="stage" class:dragging role="group" aria-label={t('viewer.hint')} tabindex="0" bind:this={stage} data-priv="files"
       onpointerdown={press} onpointermove={move} onpointerup={lift} onpointercancel={lift} use:onWheel>
-      {#if broken}
+      {#if broken || !img}
         <p>{t('editor.imageBroken')}</p>
       {:else}
         <img alt="" draggable="false" src={`data:${img.mimeType};base64,${img.data}`}
@@ -320,6 +337,12 @@
       height: 100dvh;
       border: 0;
       border-radius: 0;
+    }
+    .bar {
+      padding-top: calc(6px + env(safe-area-inset-top));
+    }
+    .foot {
+      padding-bottom: calc(6px + env(safe-area-inset-bottom));
     }
     .bar .icon-btn {
       width: 40px;

@@ -1,20 +1,20 @@
 <script lang="ts">
   import { t } from '../lib/i18n.svelte';
   import type { Chat } from '../lib/chat.svelte';
+  import { showcase } from '../lib/showcase.svelte';
   import { S } from '../lib/strings';
   import { autofocus } from '../lib/actions';
+  import Modal from './ui/Modal.svelte';
 
   let { chat }: { chat: Chat } = $props();
 
   const d = $derived(chat.dialogs[0]);
-  let dlg = $state<HTMLDialogElement>();
   let value = $state('');
 
   // Re-seed the field whenever a different request is shown.
   $effect(() => {
     if (!d) return;
     value = d.method === 'editor' ? (d.prefill ?? '') : '';
-    if (dlg && !dlg.open) dlg.showModal();
   });
 
   const cancel = () => d && chat.respond(d.id, { cancelled: true });
@@ -27,12 +27,12 @@
 
 {#if d}
   {#key d.id}
-    <dialog bind:this={dlg} oncancel={(e) => { e.preventDefault(); cancel(); }} aria-labelledby="xd-title">
+    <Modal width="520px" fullscreenMobile labelledby="xd-title" oncancel={(e) => { e.preventDefault(); cancel(); }}>
       <div class="box">
         <h2 id="xd-title">{titleOf(d.title)}</h2>
 
         {#if d.method === 'confirm'}
-          <p class="msg">{d.message}</p>
+          <p class="msg" data-priv="chat">{showcase.text(d.message)}</p>
           <div class="foot">
             <button class="btn" type="button" use:autofocus onclick={() => chat.respond(d.id, { confirmed: false })}>{S.cancel}</button>
             <button class="btn primary" type="button" onclick={() => chat.respond(d.id, { confirmed: true })}>{S.confirm}</button>
@@ -40,16 +40,16 @@
         {:else if d.method === 'select'}
           <ul class="opts">
             {#each d.options as o, i}
-              <li><button type="button" use:autofocus={i === 0} onclick={() => chat.respond(d.id, { value: o })}>{o}</button></li>
+              <li><button type="button" use:autofocus={i === 0} onclick={() => chat.respond(d.id, { value: o })}>{showcase.text(o)}</button></li>
             {/each}
           </ul>
           <div class="foot"><button class="btn quiet" type="button" onclick={cancel}>{S.cancel}</button></div>
         {:else}
           {#if d.method === 'input'}
-            <input class="field" bind:value placeholder={d.placeholder ?? ''} use:autofocus
+            <input class="field" data-priv="chat" bind:value placeholder={d.placeholder ?? ''} use:autofocus
               onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing) chat.respond(d.id, { value }); }} />
           {:else}
-            <textarea class="field mono" rows="12" bind:value use:autofocus></textarea>
+            <textarea class="field mono" data-priv="chat" rows="12" bind:value use:autofocus></textarea>
           {/if}
           <div class="foot">
             <button class="btn quiet" type="button" onclick={cancel}>{S.cancel}</button>
@@ -57,23 +57,11 @@
           </div>
         {/if}
       </div>
-    </dialog>
+    </Modal>
   {/key}
 {/if}
 
 <style>
-  dialog {
-    border: 1px solid var(--rule);
-    border-radius: 14px;
-    background: var(--raised);
-    color: var(--ink);
-    padding: 0;
-    width: min(520px, calc(100vw - 24px));
-    box-shadow: var(--shadow);
-  }
-  dialog::backdrop {
-    background: var(--scrim);
-  }
   .box {
     padding: 22px;
     display: grid;
@@ -131,5 +119,23 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+  @media (max-width: 720px) {
+    .box {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      padding: calc(18px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+    }
+    .msg,
+    .opts,
+    textarea.field {
+      flex: 1;
+      max-height: none;
+      min-height: 0;
+    }
+    .foot {
+      margin-top: auto;
+    }
   }
 </style>

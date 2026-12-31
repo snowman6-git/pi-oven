@@ -47,7 +47,7 @@
   {/if}
   {#each editors.docs as d (d.path)}
     {@const on = picked === d.path}
-    <span class="file" class:on class:dirty={d.dirty} use:contextMenu={() => items(d.path)}>
+    <span class="file" class:on use:contextMenu={() => items(d.path)}>
       <button class="tab" role="tab" type="button" aria-selected={on} tabindex={on ? 0 : -1} title={showcase.tip('files', d.path)} onclick={() => editors.activate(d.path)}
         onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); void editors.close(d.path); } }}>
         <FileIcon name={d.name} size={14} />
@@ -74,10 +74,6 @@
     border-bottom: 1px solid var(--rule);
     background: var(--paper-sunk);
     overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .tabs::-webkit-scrollbar {
-    display: none;
   }
   .tab {
     display: inline-flex;
@@ -119,7 +115,7 @@
     flex: none;
     width: 8px;
     height: 8px;
-    border-radius: 50%;
+    border-radius: 2px;
     background: var(--accent);
   }
   .split {

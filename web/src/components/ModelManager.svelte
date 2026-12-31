@@ -87,7 +87,8 @@
     ctxWin = m.contextWindow != null ? String(m.contextWindow) : '';
     maxTok = m.maxTokens != null ? String(m.maxTokens) : '';
     error = null;
-    formEl?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+    formEl?.scrollIntoView({ block: 'start', behavior });
   }
 
   function stopEditing() {
@@ -113,7 +114,12 @@
     }
   }
 
-  const num = (v: string) => (v.trim() ? Number(v) : undefined);
+  const num = (v: string) => {
+    const clean = v.replace(/[,\s]/g, '');
+    if (!clean) return undefined;
+    const n = Number(clean);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
 
   async function save() {
     error = null;
@@ -158,7 +164,10 @@
 
   let doneEl = $state<HTMLElement>();
   $effect(() => {
-    if (applied) doneEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (applied) {
+      const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+      doneEl?.scrollIntoView({ block: 'nearest', behavior });
+    }
   });
 
   async function remove(p: ModelProvider, id?: string) {
@@ -254,7 +263,7 @@
       {#if found?.length}
         <div class="found" role="group" aria-label={t('models.found')}>
           {#each found as id (id)}
-            <button type="button" class="fchip" class:on={id === modelId} onclick={() => { modelId = id; if (!modelName) modelName = ''; }}>{id}</button>
+            <button type="button" class="fchip" class:on={id === modelId} onclick={() => (modelId = id)}>{id}</button>
           {/each}
         </div>
       {/if}
@@ -304,18 +313,17 @@
   label small, .khint { font-weight: 450; color: var(--ink-3); font-size: 12px; }
   label small :global(code) { font-size: 11.5px; }
   .field { height: 36px; width: 100%; box-sizing: border-box; font-weight: 450; color: var(--ink); }
-  select.field { padding: 0 10px; font: inherit; font-size: 14px; text-overflow: ellipsis; background: var(--paper); border: 1px solid var(--rule); border-radius: 8px; }
   .inline { display: flex; align-items: center; gap: 8px; font-weight: 500; }
   label.plain { font-weight: 450; display: inline; }
   .checks { display: flex; flex-wrap: wrap; gap: 8px 22px; }
   .nums { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .probe { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-  .found { display: flex; flex-wrap: wrap; gap: 6px; max-height: 128px; overflow: auto; scrollbar-width: none; }
+  .found { display: flex; flex-wrap: wrap; gap: 6px; max-height: 128px; overflow: auto; }
   .fchip { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--rule); background: var(--paper); font: 12.5px var(--font-mono); color: var(--ink-2); }
   .fchip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-wash); }
   .err { margin: 0; color: var(--bad); font-size: 13px; overflow-wrap: anywhere; }
   .done { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--paper-sunk); border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--rule)); font-size: 13.5px; line-height: 1.6; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
-  .actions { display: flex; justify-content: flex-end; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; }
   .path { margin: 0; font-size: 11.5px; color: var(--ink-3); overflow-wrap: anywhere; }
   .have ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .have li { border: 1px solid var(--rule); border-radius: 10px; background: var(--paper); padding: 8px 10px; display: grid; gap: 6px; }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t } from '../lib/i18n.svelte';
+  import { i18n, t } from '../lib/i18n.svelte';
   import { copyText } from '../lib/clipboard';
   import { renderMarkdown } from '../lib/markdown';
   import { settings } from '../lib/settings.svelte';
@@ -23,7 +23,8 @@
 
   $effect(() => {
     const src = source;
-    settings.fx;
+    void settings.fx;
+    void i18n.lang;
     if (!streaming) {
       if (frame) { cancelAnimationFrame(frame); frame = 0; }
       if (reveal.started) streamedHtml = render(src, false);
@@ -38,7 +39,10 @@
   });
   $effect(() => () => { if (frame) cancelAnimationFrame(frame); });
 
-  const html = $derived(!streaming && !reveal.started ? renderMarkdown(source, true) : streamedHtml);
+  const html = $derived.by(() => {
+    void i18n.lang;
+    return !streaming && !reveal.started ? renderMarkdown(source, true) : streamedHtml;
+  });
 
   function onclick(e: MouseEvent) {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-copy]');
@@ -46,13 +50,13 @@
     const code = btn.closest('.code')?.querySelector('code')?.textContent ?? '';
     void copyText(code).then((ok) => {
       btn.textContent = ok ? S.copied : t('md.copyFailed');
-      setTimeout(() => (btn.textContent = S.copy), 1400);
+      setTimeout(() => { if (btn.isConnected) btn.textContent = S.copy; }, 1400);
     });
   }
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="md" class:streaming data-fx={settings.fx} {onclick}>{@html html}</div>
+<div class="md" data-fx={settings.fx} {onclick}>{@html html}</div>
 
 <style>
   .md {

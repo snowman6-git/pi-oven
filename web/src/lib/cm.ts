@@ -2,7 +2,7 @@
 // view does not carry it. Colours come from the app's own tokens, so it follows the theme (dark, light).
 
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-import { HighlightStyle, bracketMatching, indentOnInput, indentUnit, StreamLanguage, syntaxHighlighting, type LanguageSupport } from '@codemirror/language';
+import { HighlightStyle, bracketMatching, indentOnInput, indentUnit, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search';
 import { Compartment, EditorState, StateEffect, StateField, Transaction, type Extension, type Text } from '@codemirror/state';
 import { Decoration, drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, placeholder, type ViewUpdate } from '@codemirror/view';
@@ -33,6 +33,7 @@ const flashField = StateField.define({
 
 export interface Edit { from: number; to: number; insert: string }
 const remote = [Transaction.addToHistory.of(false), Transaction.remote.of(true)];
+const flashTimers = new WeakMap<EditorView, ReturnType<typeof setTimeout>>();
 
 /** A change from outside, into the editor in view: not in the undo history, selection and scroll kept, changed lines flashed. */
 export function applyRemote(view: EditorView, changes: Edit[]) {
@@ -45,8 +46,14 @@ export function applyRemote(view: EditorView, changes: Edit[]) {
     const doc = view.state.doc;
     for (let ln = doc.lineAt(Math.min(from, doc.length)).number; ln <= doc.lineAt(Math.min(to, doc.length)).number; ln++) lineStarts.add(doc.line(ln).from);
   }
-  view.dispatch({ effects: addFlash.of([...lineStarts]), annotations: remote });
-  setTimeout(() => { if (view.dom.isConnected) view.dispatch({ effects: clearFlash.of(null), annotations: remote }); }, 1700);
+  const prev = flashTimers.get(view);
+  if (prev !== undefined) clearTimeout(prev);
+  view.dispatch({ effects: [clearFlash.of(null), addFlash.of([...lineStarts])], annotations: remote });
+  const id = setTimeout(() => {
+    flashTimers.delete(view);
+    if (view.dom.isConnected) view.dispatch({ effects: clearFlash.of(null), annotations: remote });
+  }, 1700);
+  flashTimers.set(view, id);
 }
 
 /** The same for a file whose editor is not in view. */
@@ -199,5 +206,4 @@ export function createState(doc: string, indent: string, hooks: Hooks, wrap: boo
 }
 
 export const makeView = (parent: HTMLElement, state: EditorState) => new EditorView({ parent, state });
-export type { LanguageSupport };
 

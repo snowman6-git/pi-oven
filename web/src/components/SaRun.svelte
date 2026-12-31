@@ -19,12 +19,12 @@
 </script>
 
 <div class="sarun">
-  <div class="flow" class:side={run.shape === 'parallel'}>
+  <div class="flow">
     <!-- side by side, each agent has its own line below: the head keeps only the clock -->
     {#if run.shape !== 'parallel'}
       {#each run.steps as s, i (i)}
         {#if i > 0 && run.shape === 'chain'}<span class="arr" aria-hidden="true">→</span>{/if}
-        <span class="step {s.status}"><i aria-hidden="true"></i>{s.agent}<span class="sr">{t(`sa.step.${s.status}`)}</span></span>
+        <span class="step {s.status}"><i aria-hidden="true"></i>{s.agent}<span class="sr-only">{t(`sa.step.${s.status}`)}</span></span>
       {/each}
     {:else}
       <span class="ptitle">{t('sa.side', { n: run.steps.length })}</span>
@@ -116,14 +116,6 @@
   .step.pending {
     border-style: dashed;
     color: var(--ink-3);
-  }
-  .sr {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
   }
   .clock {
     margin-left: auto;

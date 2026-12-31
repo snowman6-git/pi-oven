@@ -8,9 +8,9 @@
 
 import { bezier, spring } from './sheet';
 
-export const easeOut = bezier(0.2, 0.8, 0.2, 1);
-export const easeIn = bezier(0.4, 0, 1, 1);
-export const easeInOut = bezier(0.4, 0, 0.2, 1);
+const easeOut = bezier(0.2, 0.8, 0.2, 1);
+const easeIn = bezier(0.4, 0, 1, 1);
+const easeInOut = bezier(0.4, 0, 0.2, 1);
 
 export const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -68,7 +68,7 @@ function shape(arc: Pts, bar: Pts, pos: number): Pts {
   };
 }
 
-export type Item = { arc: Pts; bar: Pts; left: number };
+export type Item = { arc: Pts; bar: Pts; left: number; level?: string };
 export type Step = { ms: number; from: number; to: number; ease: (t: number) => number; stagger: number };
 
 /** Opening: fly to the bar's start straightening into a short line (spring), then stretch right (ease-out). */
@@ -83,32 +83,33 @@ export const ROLL_UP: Step[] = [
 ];
 
 const NS = 'http://www.w3.org/2000/svg';
-let stage: SVGSVGElement | null = null;
-function stageEl(): SVGSVGElement {
-  if (stage?.isConnected) return stage;
-  stage = document.createElementNS(NS, 'svg');
-  stage.setAttribute('aria-hidden', 'true');
-  stage.setAttribute('class', 'unroll-stage');
-  document.body.appendChild(stage);
-  return stage;
-}
 
-/** Draw the lines between ring and bars along `steps`; never outside `box` (radius `round` px). */
+/** Draw the lines between ring and bars along `steps` on its own SVG stage (safe under concurrent collapses);
+    clipped to `box` (radius `round` px) and cancelled cleanly if `box` disconnects mid-flight. */
 export function play(items: Item[], steps: Step[], box: Element, round = 10): Promise<void> {
+  if (!items.length || !box.isConnected) return Promise.resolve();
   return new Promise((done) => {
-    const st = stageEl();
-    const lines = items.map(() => {
+    const st = document.createElementNS(NS, 'svg');
+    st.setAttribute('aria-hidden', 'true');
+    st.setAttribute('class', 'unroll-stage');
+    document.body.appendChild(st);
+    const lines = items.map((item) => {
       const track = document.createElementNS(NS, 'polyline');
       const fill = document.createElementNS(NS, 'polyline');
       track.setAttribute('class', 'trk');
-      fill.setAttribute('class', 'arc');
+      fill.setAttribute('class', item.level ? `arc ${item.level}` : 'arc');
       st.append(track, fill);
       return { track, fill };
     });
     const total = steps.reduce((t, s) => t + s.ms + s.stagger * (items.length - 1), 0);
     const str = (a: [number, number][]) => a.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
     const t0 = performance.now();
+    const finish = () => {
+      st.remove();
+      done();
+    };
     const frame = (now: number) => {
+      if (!box.isConnected) return finish();
       const el = now - t0;
       const r = box.getBoundingClientRect();
       st.style.clipPath = `inset(${r.top}px ${innerWidth - r.right}px ${innerHeight - r.bottom}px ${r.left}px round ${round}px)`;
@@ -132,14 +133,7 @@ export function play(items: Item[], steps: Step[], box: Element, round = 10): Pr
         lines[j].track.style.strokeWidth = lines[j].fill.style.strokeWidth = String(sh.w);
       });
       if (el < total) requestAnimationFrame(frame);
-      else {
-        for (const l of lines) {
-          l.track.remove();
-          l.fill.remove();
-        }
-        st.style.clipPath = '';
-        done();
-      }
+      else finish();
     };
     requestAnimationFrame(frame);
   });

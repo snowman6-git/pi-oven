@@ -1,4 +1,4 @@
-import { t } from './i18n';
+import { t } from './i18n.ts';
 // How fast an answer is coming: the wait before the first token (TTFT) and the rate once it flows (tokens a second).
 // pi's events carry no timing, so it is measured here as they arrive. The rate uses the output token count pi
 // sends with each piece when the provider reports it, and an estimate from the characters otherwise.

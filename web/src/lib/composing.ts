@@ -189,7 +189,7 @@ export function inFolder(path: string, cwd: string): string | null {
 
 export interface Line { k: 'add' | 'del' | 'ctx' | 'gap'; n?: number; x: string }
 
-export function countLines(s: string): number {
+function countLines(s: string): number {
   let n = 0;
   for (let i = s.indexOf('\n'); i >= 0; i = s.indexOf('\n', i + 1)) n++;
   return s === '' || s.endsWith('\n') ? n : n + 1;

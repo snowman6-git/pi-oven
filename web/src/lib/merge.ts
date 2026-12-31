@@ -102,7 +102,7 @@ export type Merge =
   | { ok: true; text: string; /** from what is in the editor to the merged text */ changes: Change[] }
   | { ok: false; reason: 'overlap' | 'large' | 'wide' };
 
-export const MAX_MERGE_CHARS = 500_000;
+const MAX_MERGE_CHARS = 500_000;
 
 /** Fewer than this share of the base's lines changing on disk counts as an edit; more is a rewrite. */
 const WIDE = 0.5;

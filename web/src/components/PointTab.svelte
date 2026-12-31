@@ -49,9 +49,11 @@
 
   /** Back to the message in the conversation (if it is still there), and a moment of light on it. */
   async function jump(p: Pin) {
+    if (!p.mkey) { app.flash(t('point.notFound')); return; }
     chat.editors.activate(null);
     await tick();
-    const el = document.querySelector<HTMLElement>(`[data-msg="${CSS.escape(p.mkey ?? '')}"]`);
+    const scope = chat.flight.get('scroller');
+    const el = scope?.querySelector<HTMLElement>(`[data-msg="${CSS.escape(p.mkey)}"]`) ?? null;
     if (!el) { app.flash(t('point.notFound')); return; }
     if (app.narrow) app.inspectorDrawer = false;
     showIn(el);
@@ -114,7 +116,7 @@
           {#if p.kind === 'url'}
             <a class="mono val link" data-priv="hosts" href={reachable(p.value, host)} target="_blank" rel="noopener noreferrer">{displayUrl(p.value)}</a>
           {:else}
-            <code class="mono val" data-priv={p.kind === 'secret' ? 'secrets' : undefined}>{p.kind === 'secret' ? (shown[p.id] ? p.value : mask(p.value)) : p.value}</code>
+            <code class="mono val" data-priv={p.kind === 'secret' ? 'secrets' : 'chat'}>{p.kind === 'secret' ? (shown[p.id] ? p.value : mask(p.value)) : showcase.text(p.value)}</code>
           {/if}
         </li>
         {/if}
@@ -188,7 +190,7 @@
   .val { font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; min-width: 0; }
   .hit .top .val { flex: 1; }
   .link { color: var(--accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 2px; }
-  .link:hover { text-decoration-color: currentColor; }
+  @media (hover: hover) { .link:hover { text-decoration-color: currentColor; } }
   .btns { display: flex; flex: none; }
   .sm { width: 26px; height: 26px; }
   .pin.msg { gap: 4px; }

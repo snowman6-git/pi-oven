@@ -1,11 +1,17 @@
 <script lang="ts">
   import { t } from '../lib/i18n.svelte';
   import { app } from '../lib/app.svelte';
+  import { serverUrl } from '../lib/settings.svelte';
   import { S } from '../lib/strings';
   import Icon from './Icon.svelte';
   let token = $state('');
   // Only the app (desktop or phone) sets this: the way back to choosing another server.
   const back = (window as unknown as { __piOvenBack?: () => void }).__piOvenBack;
+
+  function useThisPage() {
+    serverUrl.value = '';
+    void app.boot();
+  }
 </script>
 
 <main>
@@ -20,6 +26,9 @@
     {#if app.error === 'wrong'}<p class="err" role="alert">{S.tokenWrong}</p>{/if}
     {#if app.error === 'locked'}<p class="err" role="alert">{S.tokenLocked}</p>{/if}
     <button class="btn primary" type="submit" disabled={!token.trim()}>{S.tokenSubmit}</button>
+    {#if !back && serverUrl.value}
+      <button class="btn quiet" type="button" onclick={useThisPage}>{S.serverReset}</button>
+    {/if}
   </form>
 </main>
 
@@ -33,8 +42,8 @@
   }
   .back {
     position: absolute;
-    top: 12px;
-    left: 12px;
+    top: calc(12px + env(safe-area-inset-top));
+    left: calc(12px + env(safe-area-inset-left));
     width: 40px;
     height: 40px;
   }
@@ -48,8 +57,6 @@
     font-size: 44px;
     letter-spacing: -0.05em;
     line-height: 1;
-  }
-  h1 {
     display: flex;
     align-items: center;
     gap: 12px;

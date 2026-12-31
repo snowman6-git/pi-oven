@@ -2,6 +2,7 @@
   import { showIn } from '../lib/showin';
   import { t as tr } from '../lib/i18n.svelte';
   import type { Chat } from '../lib/chat.svelte';
+  import { flightAnchor } from '../lib/flight.svelte';
   import type { BgTask } from '../lib/protocol';
   import { runClock } from '../lib/util';
   import { settings } from '../lib/settings.svelte';
@@ -10,10 +11,12 @@
   import { trackPopover } from '../lib/popover.svelte';
   import { grow, shrink } from '../lib/sheet';
   import { runCount, runName, type Run } from '../addons/subagents';
+  import { S } from '../lib/strings';
+  import Icon from './Icon.svelte';
   import SaSegs from './SaSegs.svelte';
   import SaRun from './SaRun.svelte';
 
-  let { chat }: { chat: Chat } = $props();
+  let { chat, demo = false }: { chat: Chat; demo?: boolean } = $props();
 
   // One row above the message box. Subagent runs come first, as squarer chips with a bar per agent (Settings → Theme
   // can put them in a tray instead); a thin rule; then background tasks as round chips. Kept apart, so the row reads
@@ -35,7 +38,7 @@
   let now = $state(Date.now());
   const anyRunning = $derived(chat.bgChips.some((t) => t.status === 'running') || runs.some((r) => r.state === 'running') || !!sa.open);
   $effect(() => {
-    if (!anyRunning) return;
+    if (!anyRunning || demo) return;
     now = Date.now();
     const t = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(t);
@@ -57,7 +60,7 @@
   const goingRuns = $derived(runs.filter((r) => r.state === 'running').length);
   const showCall = (r: Run) => {
     sa.open = null;
-    showIn(document.querySelector(`[data-tool="${CSS.escape(r.toolId)}"]`));
+    showIn(chat.flight?.get('tool', r.toolId) ?? null);
   };
   const runBad = (r: Run) => r.state === 'failed';
 </script>
@@ -70,7 +73,7 @@
     {#if runs.length}
       <span class="sagroup" class:shared={chips.length > 0} role="group" aria-label={tr('sa.title')} bind:clientWidth={saW}>
         {#if folded}
-          <span class="sachip" data-sa-group class:run={goingRuns > 0} class:on={sa.open === '*'}>
+          <span class="sachip" data-sa-group use:flightAnchor={{ flight: chat.flight, kind: 'sa-group' }} class:run={goingRuns > 0} class:on={sa.open === '*'}>
             <button class="main" type="button" aria-haspopup="dialog" aria-expanded={sa.open === '*'} onclick={() => toggleSa('*')}>
               <span class="dot"><SaSegs steps={allSteps} /></span>
               <span class="nm">{tr('sa.group', { n: runs.length })}</span>
@@ -80,7 +83,7 @@
         {:else}
           {#each runs as r (r.toolId)}
             {@const going = r.state === 'running'}
-            <span class="sachip" data-sa-chip={r.toolId} class:land={sa.landing.includes(r.toolId)} class:fading={sa.fading.includes(r.toolId)}
+            <span class="sachip" data-sa-chip={r.toolId} use:flightAnchor={{ flight: chat.flight, kind: 'sa-chip', id: r.toolId }} class:land={sa.landing.includes(r.toolId)} class:fading={sa.fading.includes(r.toolId)}
               class:run={going} class:bad={runBad(r)} class:on={sa.open === r.toolId}>
               <button class="main" type="button" aria-haspopup="dialog" aria-expanded={sa.open === r.toolId} onclick={() => toggleSa(r.toolId)}>
                 <span class="dot"><SaSegs steps={r.steps} /></span>
@@ -102,7 +105,7 @@
       {#if chips.length}<span class="sep" aria-hidden="true"></span>{/if}
     {/if}
     {#each chips.slice(0, fit) as t (t.id)}
-      <span class="bgchip" data-bg-chip={t.id} class:land={chat.bgLanding.includes(t.id)} class:fading={chat.bgFading.includes(t.id)} class:run={t.status === 'running'} class:bad={t.status === 'failed' || t.status === 'killed'}>
+      <span class="bgchip" data-bg-chip={t.id} use:flightAnchor={{ flight: chat.flight, kind: 'bg-chip', id: t.id }} class:land={chat.bgLanding.includes(t.id)} class:fading={chat.bgFading.includes(t.id)} class:run={t.status === 'running'} class:bad={t.status === 'failed' || t.status === 'killed'}>
         <button class="main" type="button" onclick={() => { chat.bgFocus = t.id; chat.bgOpen = true; chat.dismissBg(t.id); }} aria-haspopup="dialog"
           title={showcase.tip('files', t.command.split('\n')[0])}>
           <span class="dot" role="img" aria-label={tr(`bg.status.${t.status}`)}></span>
@@ -120,12 +123,16 @@
     {/each}
     <!-- What does not fit in the one row piles up in one small circle. It is there (hidden) before the first one is stacked, so a task has somewhere to land. -->
     {#if chips.length > fit}
-      <button class="stack" data-bg-stack class:land={rest.length === 0} class:run={rest.some((t) => t.status === 'running')} class:bad={rest.some((t) => t.status === 'failed' || t.status === 'killed')}
+      <button class="stack" data-bg-stack use:flightAnchor={{ flight: chat.flight, kind: 'bg-stack' }} class:land={rest.length === 0} class:run={rest.some((t) => t.status === 'running')} class:bad={rest.some((t) => t.status === 'failed' || t.status === 'killed')}
         type="button" aria-label={tr('chips.more', { n: rest.length })} title={tr('chips.more', { n: rest.length })} aria-haspopup="dialog" onclick={() => (chat.bgOpen = true)}>+{rest.length}</button>
     {/if}
   </div>
   {#if sa.open && sheetRuns.length}
     <div class="sheet sasheet" in:grow out:shrink role="dialog" aria-label={tr('sa.title')}>
+      <div class="sahead">
+        <b>{tr('sa.title')}</b>
+        <button class="icon-btn" type="button" aria-label={S.close} onclick={() => (sa.open = null)}><Icon name="x" size={16} /></button>
+      </div>
       {#each sheetRuns as r (r.toolId)}
         <div class="sarow"><SaRun run={r} {now} onshow={() => showCall(r)} /></div>
       {/each}
@@ -138,8 +145,6 @@
   .bgrow {
     max-width: calc(var(--measure) + 74px);
     margin: 0 auto 8px;
-  }
-  .bgrow {
     display: flex;
     flex-wrap: nowrap;
     align-items: center;
@@ -364,14 +369,29 @@
     gap: 0;
     padding: 0;
   }
+  .sahead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 8px 8px 16px;
+    border-bottom: 1px solid var(--rule);
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .sahead .icon-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    justify-content: center;
+  }
   .sarow {
     padding: 14px 16px;
   }
   .sarow + .sarow {
     border-top: 1px solid var(--rule);
   }
-  /* the first one takes the free space above, so they sit at the bottom and the top ones show as the sheet grows */
-  .sarow:first-child {
+  /* the header takes the free space above, so items sit at the bottom and reveal as the sheet grows */
+  .sahead:first-child {
     margin-top: auto;
   }
 </style>

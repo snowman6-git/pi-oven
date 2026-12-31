@@ -1,5 +1,5 @@
 // Subscription usage limits: the pure part (what the server sends → what the ring and the cards show).
-import { locale, t } from './i18n';
+import { locale, t } from './i18n.ts';
 
 export type LimitWindowWire = { minutes: number; used: number; resetInMs: number | null };
 export type LimitAccount = { id: string; email?: string | null; plan?: string | null };

@@ -1,4 +1,4 @@
-import { t } from '../lib/i18n';
+import { t } from '../lib/i18n.ts';
 // Add-on for `@juicesharp/rpiv-todo`: the model keeps a task list with its `todo` tool, and that package draws it
 // in the terminal. Here the list is read back out of the conversation (every call's `details` holds the whole
 // list) and, for calls that never show up as a tool result, from the entries the package saves.

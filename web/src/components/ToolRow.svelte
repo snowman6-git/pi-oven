@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from '../lib/i18n.svelte';
   import type { ToolBlock } from '../lib/chat.svelte';
+  import { flightAnchor, type FlightAnchors } from '../lib/flight.svelte';
   import { app } from '../lib/app.svelte';
   import { showcase } from '../lib/showcase.svelte';
   import { settings } from '../lib/settings.svelte';
@@ -9,7 +10,7 @@
   import { duration, runClock } from '../lib/util';
   import Diff from './Diff.svelte';
 
-  let { tool }: { tool: ToolBlock } = $props();
+  let { tool, flight }: { tool: ToolBlock; flight?: FlightAnchors } = $props();
   let open = $state(false);
   let expanded = $state(false);
 
@@ -62,7 +63,7 @@
   );
 </script>
 
-<div class="tool-row" data-status={tool.status} data-tool={tool.id}>
+<div class="tool-row" data-status={tool.status} data-tool={tool.id} use:flightAnchor={{ flight, kind: 'tool', id: tool.id }}>
   <button class="head" type="button" aria-expanded={open} onclick={() => (open = !open)} use:contextMenu={toolItems}>
     <span class="dot" role="img" aria-label={label}></span>
     <span class="name">{tool.name}</span>

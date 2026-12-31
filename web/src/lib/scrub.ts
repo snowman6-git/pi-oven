@@ -2,7 +2,7 @@
 // switched on its own. It only changes what is drawn; nothing stored or sent is touched.
 
 import { findSecrets, mask, type CompiledRule } from './points.ts';
-import { t as tr } from './i18n';
+import { t as tr } from './i18n.ts';
 
 export interface ScrubOpts {
   /** The project folders (full paths) and the home folder, as this machine knows them. */

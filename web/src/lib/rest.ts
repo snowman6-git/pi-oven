@@ -1,6 +1,6 @@
 // What the server did while nobody was working, as one quiet line for the chat: the session's own note
 // (`oven-rest` custom message from `/oven-note`, so a reload shows it too).
-import { currentLang, t } from './i18n';
+import { currentLang, t } from './i18n.ts';
 import { compactNumber } from './util.ts';
 
 export interface RestNote {

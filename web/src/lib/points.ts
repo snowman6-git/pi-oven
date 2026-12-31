@@ -1,4 +1,4 @@
-import { t } from './i18n';
+import { t } from './i18n.ts';
 // "Points": the things worth keeping in view while building: addresses a server printed, tokens it
 // handed out. Found by pattern in what the conversation already contains; nothing leaves the browser.
 // A heuristic, so it can miss one or flag one that is not; a person can always pin by hand.
@@ -176,7 +176,7 @@ export function reachable(url: string, pageHost: string): string {
 const CAP = 60_000;
 const cut = (s: string) => (s.length > CAP ? s.slice(0, CAP / 2) + '\n' + s.slice(-CAP / 2) : s);
 
-export function itemTexts(item: any): string[] {
+function itemTexts(item: any): string[] {
   switch (item.kind) {
     case 'user': return [item.text];
     case 'bash': return [item.command, item.output];

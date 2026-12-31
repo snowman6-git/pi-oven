@@ -4,7 +4,7 @@ import { app } from './app.svelte';
 import { copyText } from './clipboard';
 import type { Chat } from './chat.svelte';
 import type { ThinkingLevel } from './protocol';
-import { t, type Key } from './i18n';
+import { locale, t, type Key } from './i18n';
 
 export interface Builtin { name: string; description: string; run: (chat: Chat, arg: string) => void | Promise<void> }
 
@@ -45,8 +45,10 @@ export const builtins: Builtin[] = [
   {
     name: 'copy', get description() { return t('slash.desc.copy'); },
     run: async (c) => {
-      const r = await c.conn.request<{ text: string | null }>({ type: 'get_last_assistant_text' });
-      if (r.text) c.toast((await copyText(r.text)) ? t('appmsg.copied') : t('appmsg.copyFailed'), 'info');
+      try {
+        const r = await c.conn.request<{ text: string | null }>({ type: 'get_last_assistant_text' });
+        if (r.text) c.toast((await copyText(r.text)) ? t('appmsg.copied') : t('appmsg.copyFailed'), 'info');
+      } catch (e) { c.notice('error', (e as Error).message); }
     },
   },
   {
@@ -54,7 +56,7 @@ export const builtins: Builtin[] = [
     run: async (c) => {
       await c.refreshStats();
       const s = c.stats;
-      say(c, s ? t('slash.stats', { req: s.userMessages, res: s.assistantMessages, tools: s.toolCalls, tokens: s.tokens.total.toLocaleString(), cost: s.cost.toFixed(3) }) : t('slash.noStats'));
+      say(c, s ? t('slash.stats', { req: s.userMessages, res: s.assistantMessages, tools: s.toolCalls, tokens: s.tokens.total.toLocaleString(locale()), cost: s.cost.toFixed(3) }) : t('slash.noStats'));
     },
   },
   { name: 'reload', get description() { return t('slash.desc.reload'); }, run: (c) => app.restartChat(c) },

@@ -8,6 +8,12 @@ export interface PinRule { id: string; name: string; pattern: string; on: boolea
 const KEY = 'pi-oven.pinrules';
 const MAX = 20;
 
+/** `crypto.randomUUID()` is unavailable on plain HTTP LAN origins. */
+function newId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function load(): PinRule[] {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? '[]');
@@ -15,7 +21,7 @@ function load(): PinRule[] {
     return v
       .filter((r) => r && typeof r.pattern === 'string' && typeof r.name === 'string')
       .slice(0, MAX)
-      .map((r) => ({ id: String(r.id ?? crypto.randomUUID()), name: r.name.slice(0, 40), pattern: r.pattern, on: r.on !== false }));
+      .map((r) => ({ id: String(r.id ?? newId()), name: r.name.slice(0, 40), pattern: r.pattern, on: r.on !== false }));
   } catch {
     return [];
   }
@@ -36,7 +42,7 @@ class PinRules {
   add(name: string, pattern: string): string | null {
     const problem = ruleProblem(pattern) ?? (this.list.length >= MAX ? t('rules.max', { n: MAX }) : null);
     if (problem) return problem;
-    this.list.push({ id: crypto.randomUUID(), name: name.trim().slice(0, 40) || t('rules.rule'), pattern, on: true });
+    this.list.push({ id: newId(), name: name.trim().slice(0, 40) || t('rules.rule'), pattern, on: true });
     this.#save();
     return null;
   }

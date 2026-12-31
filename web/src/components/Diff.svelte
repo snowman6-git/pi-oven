@@ -1,12 +1,14 @@
 <script lang="ts">
+  import { t } from '../lib/i18n.svelte';
+  import { showcase } from '../lib/showcase.svelte';
   // pi's edit tool returns a ready-made diff: "+ 52 text", "- 48 text", "  47 text", "     ..." for gaps.
   let { diff }: { diff: string } = $props();
   const lines = $derived(diff.split('\n').map((raw) => ({ raw, kind: raw[0] === '+' ? 'add' : raw[0] === '-' ? 'del' : 'ctx' })));
 </script>
 
-<div class="diff" role="group" aria-label="diff">
+<div class="diff" role="group" aria-label={t('diff.label')} data-priv="files">
   {#each lines as l, i (i)}
-    <div class="ln {l.kind}"><span class="sign" aria-hidden="true">{l.raw[0] === '+' || l.raw[0] === '-' ? l.raw[0] : ' '}</span><span class="txt">{l.raw.slice(1)}</span></div>
+    <div class="ln {l.kind}"><span class="sign" aria-hidden="true">{l.raw[0] === '+' || l.raw[0] === '-' ? l.raw[0] : ' '}</span><span class="txt">{showcase.text(l.raw.slice(1))}</span></div>
   {/each}
 </div>
 

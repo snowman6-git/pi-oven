@@ -4,6 +4,7 @@
 
 import { api, HttpError, type FileText } from './api';
 import { t } from './i18n';
+import { TimerBag } from './timers';
 
 export interface Doc {
   path: string;
@@ -45,6 +46,8 @@ export interface Selection {
 export interface EditorHost {
   flash(text: string): void;
   ask(o: { title: string; body?: string; items?: string[]; confirm: string; danger?: boolean }): Promise<boolean>;
+  /** True when the owning session is the one currently shown on screen (suppresses background stat polls). */
+  isActive?(): boolean;
 }
 
 /** Dragging a file from the explorer carries this (the path, and which session it belongs to). */
@@ -66,11 +69,11 @@ export class Editors {
   onChatShown: (() => void) | null = null;
   /** Chat and editor side by side (when there is room) instead of one at a time in tabs. */
   split = $state(read('pi-oven.split', true));
-  /** How much of the width the conversation gets in a split. */
   /** The file fills the conversation area, over the message box too (the toggle in the file's footer, or Esc). */
   full = $state(false);
   /** Paths of markdown files shown rendered instead of as text. */
   previewing = $state<string[]>([]);
+  /** How much of the width the conversation gets in a split. */
   splitFrac = $state(Math.min(0.7, Math.max(0.3, read('pi-oven.split-frac', 0.5))));
   /** The file that was last in view: what a split keeps showing when no tab is picked. */
   last = $state<string | null>(null);
@@ -89,10 +92,10 @@ export class Editors {
       `later`: the person is mid-composition; `none`: no editor holds this file yet. */
   applyRemote: ((path: string, f: FileText) => { result: 'applied'; lines: number } | { result: 'conflict' | 'later' | 'none' }) | null = null;
 
-  #timer: ReturnType<typeof setInterval> | undefined;
+  #timers = new TimerBag();
   #soon: ReturnType<typeof setTimeout> | undefined;
   #polling = false;
-  #disposed = false;
+  #loadSeq = new Map<string, number>();
   /** A revision seen on disk once: it is only taken in when it is seen again, so a file caught half-written is not. */
   #seen = new Map<string, string>();
   /** Saved, made or renamed here a moment ago: the folder watch telling of it is no news. */
@@ -102,13 +105,11 @@ export class Editors {
   constructor(private runtimeId: string, cwd: string, private host: EditorHost) {
     this.#key = `pi-oven.editor:${cwd}`;
     this.#restore();
-    this.#timer = setInterval(() => void this.poll(), POLL_MS);
+    this.#timers.interval(() => void this.poll(), POLL_MS);
   }
 
   dispose() {
-    this.#disposed = true;
-    clearInterval(this.#timer);
-    clearTimeout(this.#soon);
+    this.#timers.dispose();
   }
 
   get dirtyCount() {
@@ -193,8 +194,11 @@ export class Editors {
     const i = this.docs.findIndex((d) => d.path === path);
     if (i < 0) return true;
     this.docs.splice(i, 1);
+    this.#seen.delete(path);
+    this.#loadSeq.delete(path);
     if (this.active === path) this.active = this.docs[Math.min(i, this.docs.length - 1)]?.path ?? null;
     if (this.last === path) this.last = this.active ?? this.docs[0]?.path ?? null;
+    if (this.docs.length === 0) this.full = false;
     this.previewing = this.previewing.filter((p) => p !== path);
     this.#persist();
     return true;
@@ -239,9 +243,12 @@ export class Editors {
   async #load(path: string) {
     const doc = this.get(path);
     if (!doc) return;
-    if (doc.image) return this.#loadImage(doc);
+    const seq = (this.#loadSeq.get(path) ?? 0) + 1;
+    this.#loadSeq.set(path, seq);
+    if (doc.image) return this.#loadImage(doc, seq);
     try {
       const f = await api.readFile(this.runtimeId, path);
+      if (this.#timers.disposed || this.#loadSeq.get(path) !== seq) return;
       doc.base = f.content;
       doc.rev = f.rev;
       doc.eol = f.eol;
@@ -252,6 +259,7 @@ export class Editors {
       doc.missing = false;
       doc.version++;
     } catch (e) {
+      if (this.#timers.disposed || this.#loadSeq.get(path) !== seq) return;
       const st = e instanceof HttpError ? e.status : 0;
       doc.error = st === 415 ? t('editor.err.e415')
         : st === 413 ? t('editor.err.e413')
@@ -260,14 +268,21 @@ export class Editors {
         : t('editor.err.read');
       doc.missing = st === 404;
     } finally {
-      doc.loading = false;
+      if (this.#loadSeq.get(path) === seq) doc.loading = false;
     }
   }
 
   /** An image is only looked at: its revision says when the picture should be fetched again. */
-  async #loadImage(doc: Doc) {
+  async #loadImage(doc: Doc, seq: number, retry = true) {
     try {
-      const st = (await api.statFiles(this.runtimeId, [doc.path]))[doc.path];
+      let st = (await api.statFiles(this.runtimeId, [doc.path]))[doc.path];
+      if (!st && retry && !this.#timers.disposed) {
+        // Atomic image replace can briefly report 404; retry once before marking missing.
+        await new Promise<void>((r) => { this.#timers.timeout(r, 300); });
+        if (this.#timers.disposed || this.#loadSeq.get(doc.path) !== seq) return;
+        st = (await api.statFiles(this.runtimeId, [doc.path]))[doc.path];
+      }
+      if (this.#timers.disposed || this.#loadSeq.get(doc.path) !== seq) return;
       if (!st) {
         doc.error = t('editor.err.e404');
         doc.missing = true;
@@ -279,9 +294,9 @@ export class Editors {
         doc.version++;
       }
     } catch {
-      doc.error = t('editor.err.read');
+      if (this.#loadSeq.get(doc.path) === seq) doc.error = t('editor.err.read');
     } finally {
-      doc.loading = false;
+      if (this.#loadSeq.get(doc.path) === seq) doc.loading = false;
     }
   }
 
@@ -316,7 +331,11 @@ export class Editors {
   }
 
   ownChange(path: string) {
-    this.#saved.set(path, Date.now());
+    const now = Date.now();
+    this.#saved.set(path, now);
+    if (this.#saved.size > 32) {
+      for (const [k, at] of this.#saved) if (now - at >= 2000) this.#saved.delete(k);
+    }
   }
   savedHere(path: string) {
     return Date.now() - (this.#saved.get(path) ?? 0) < 2000;
@@ -329,20 +348,21 @@ export class Editors {
 
   /** Look at the disk for every open file: what pi (or anything else) changed is brought in, not overwritten. */
   async poll() {
-    if (this.#disposed || this.#polling || document.hidden) return;
+    if (this.#timers.disposed || this.#polling || document.hidden) return;
+    if (this.host.isActive && !this.host.isActive()) return;
     const open = this.docs.filter((d) => !d.loading && !d.error);
     if (!open.length) return;
     this.#polling = true;
     let again = false;
     try {
       const now = await api.statFiles(this.runtimeId, open.map((d) => d.path));
-      if (this.#disposed) return;
+      if (this.#timers.disposed) return;
       for (const d of open) {
-        if (this.#disposed || !this.get(d.path) || d.saving) continue;
+        if (this.#timers.disposed || !this.get(d.path) || d.saving) continue;
         const st = now[d.path];
         if (st === undefined) continue;
         if (d.image) {
-          if (st === null) d.error = t('editor.err.e404');
+          if (st === null) { d.error = t('editor.err.e404'); d.missing = true; }
           else if (st.rev !== d.rev) { d.rev = st.rev; d.size = st.size; d.version++; }
           continue;
         }
@@ -365,14 +385,14 @@ export class Editors {
     finally {
       this.#polling = false;
     }
-    if (again && !this.#disposed) this.pollSoon(600);
+    if (again && !this.#timers.disposed) this.pollSoon(600);
   }
 
   /** The disk has a newer version: take in the lines that changed. Returns false if it should be tried again. */
   async #bringIn(d: Doc, rev: string): Promise<boolean> {
     let f: FileText;
     try { f = await api.readFile(this.runtimeId, d.path, true); } catch { return true; }
-    if (this.#disposed || !this.get(d.path) || d.saving) return true;
+    if (this.#timers.disposed || !this.get(d.path) || d.saving) return true;
     if (f.rev !== rev) return false; // it moved on while being read
     const r = this.applyRemote?.(d.path, f) ?? { result: 'none' as const };
     if (r.result !== 'applied') {
@@ -397,9 +417,9 @@ export class Editors {
 
   /** pi just ran something that may have written files. */
   pollSoon(ms = 350) {
-    if (this.#disposed) return;
-    clearTimeout(this.#soon);
-    this.#soon = setTimeout(() => void this.poll(), ms);
+    if (this.#timers.disposed) return;
+    this.#timers.clear(this.#soon);
+    this.#soon = this.#timers.timeout(() => void this.poll(), ms);
   }
 
   // ── memory across reloads (which tabs, not what was typed) ──────────────

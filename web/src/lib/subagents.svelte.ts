@@ -10,6 +10,7 @@
 // and the notice stays hidden until it lands. The flights themselves are BgFlight's.
 
 import { api } from './api';
+import { TimerBag } from './timers';
 import {
   NOTICE, TOOL, applyDetails, applyStatus, fromArgs, noticeFrom, type Notice, type Run, type RunState,
 } from '../addons/subagents';
@@ -19,7 +20,7 @@ export interface SubagentHost {
   /** pi-subagents is installed in this pi (its commands are there): otherwise nothing here runs or shows. */
   enabled(): boolean;
   sessionFile(): string | undefined;
-  /** The conversation is on screen and the page is in view: only then is a chip flown. */
+  /** The conversation is on screen, the page is in view, and BgFlight is mounted: only then is a chip flown. */
   visible(): boolean;
   /** Put a notice found in the session file into the conversation (unless it is there already). Its item key, or null. */
   addNotice(rec: any): number | null;
@@ -29,7 +30,7 @@ const POLL_MS = 2000;
 /** A finished run waits this long for its notice before its chip goes by itself. */
 const NOTICE_WAIT_MS = 15 * 60_000;
 /** A foreground run's chip stays this long after it ends (its result is right there in its tool row). */
-const FOREGROUND_LINGER_MS = 1200;
+const FOREGROUND_LINGER_MS = 900;
 
 export class Subagents {
   runs = $state<Run[]>([]);
@@ -42,18 +43,20 @@ export class Subagents {
   events = $state<{ n: number; id: string; state: RunState }[]>([]);
   /** A chip to fly into the conversation: to the notice with `key`, or (no key) back to its tool row. */
   handoffs = $state<{ n: number; id: string; key: number | null }[]>([]);
-  /** Notice items kept hidden until their chip lands. */
+  /** Notice items kept hidden until their chip(s) land. */
   hold = $state<number[]>([]);
   /** The run whose sheet is open (its tool id; `*` for all of them), or none. */
   open = $state<string | null>(null);
 
   #seq = 0;
+  #timers = new TimerBag();
   #pollTimer: ReturnType<typeof setTimeout> | undefined;
   #tailTimer: ReturnType<typeof setTimeout> | undefined;
   /** Tool ids of ended background runs whose notice has not come. */
   #awaiting = new Set<string>();
-  #disposed = false;
-  #polling = false; // a round is waiting for its answers: another must not start beside it
+  /** Tracks which toolIds are still flying to a given notice key (supports batched multi-run notices). */
+  #holdRefs = new Map<number, Set<string>>();
+  #polling = false;
   #tailing = false;
 
   constructor(private host: SubagentHost) {}
@@ -85,7 +88,9 @@ export class Subagents {
     if (!run) return;
     this.#set(run);
     this.landing = [...this.landing, toolId];
-    setTimeout(() => (this.landing = this.landing.filter((x) => x !== toolId)), 20_000); // never stuck hidden
+    this.#timers.timeout(() => {
+      if (this.landing.includes(toolId)) this.landing = this.landing.filter((x) => x !== toolId);
+    }, 20_000);
     this.launches = [...this.launches.slice(-30), { n: ++this.#seq, toolId }];
   }
 
@@ -107,19 +112,28 @@ export class Subagents {
 
   /** A notice reached the conversation (live, or found in the file) as the item with `key`. */
   arrived(notice: Notice, key: number) {
-    const run =
-      this.runs.find((r) => r.runId && notice.runIds.includes(r.runId)) ??
-      // no id to match (an older package): the oldest background run that ended or is going with one of its agents
-      this.runs.filter((r) => r.background && (this.#awaiting.has(r.toolId) || r.state === 'running') && r.steps.some((s) => notice.agents.includes(s.agent))).sort((a, b) => a.startedAt - b.startedAt)[0];
-    if (!run) return;
-    if (run.state === 'running') {
-      // the notice can beat the status file
-      const ended: Run = { ...run, state: notice.status === 'completed' ? 'done' : 'failed', endedAt: Date.now() };
-      this.#set(ended);
-      this.#ended(ended, false);
+    // Resolve ALL runs listed in a batched notice (not only the first match).
+    let matched = notice.runIds.length
+      ? this.runs.filter((r) => r.runId && notice.runIds.includes(r.runId))
+      : [];
+    if (!matched.length) {
+      // No id to match (an older package): oldest background run that ended or is going with one of its agents.
+      const fallback = this.runs
+        .filter((r) => r.background && (this.#awaiting.has(r.toolId) || r.state === 'running') && r.steps.some((s) => notice.agents.includes(s.agent)))
+        .sort((a, b) => a.startedAt - b.startedAt)[0];
+      if (fallback) matched = [fallback];
     }
-    this.#awaiting.delete(run.toolId);
-    this.#handOver(run.toolId, key);
+    if (!matched.length) return;
+    for (const run of matched) {
+      if (run.state === 'running') {
+        // the notice can beat the status file
+        const ended: Run = { ...run, state: notice.status === 'completed' ? 'done' : 'failed', endedAt: Date.now() };
+        this.#set(ended);
+        this.#ended(ended, false);
+      }
+      this.#awaiting.delete(run.toolId);
+      this.#handOver(run.toolId, key);
+    }
   }
 
   /** After the conversation was (re)loaded: background runs launched in it whose notice is not there are going on. */
@@ -129,10 +143,12 @@ export class Subagents {
     for (const it of items) {
       if (it.kind !== 'assistant') continue;
       for (const b of it.blocks) {
-        if (b.type !== 'tool' || b.name !== TOOL || this.#get(b.id)) continue;
+        if (!b || b.type !== 'tool' || b.name !== TOOL) continue;
         const d = b.details;
         if (typeof d?.asyncDir !== 'string' || (typeof d?.asyncId === 'string' && noticed.has(d.asyncId))) continue;
-        const base = fromArgs(b.id, b.args, Date.now());
+        const existing = this.#get(b.id);
+        if (existing?.asyncDir) continue;
+        const base = existing ?? fromArgs(b.id, b.args, Date.now());
         if (!base) continue;
         this.#set(applyDetails(base, d, true, false, Date.now()));
       }
@@ -153,14 +169,14 @@ export class Subagents {
   // ── following background runs ─────────────────────────────────────────────
 
   #poll() {
-    if (this.#pollTimer || this.#polling || this.#disposed) return;
-    this.#pollTimer = setTimeout(() => void this.#pollOnce(), 300);
+    if (this.#pollTimer || this.#polling || this.#timers.disposed) return;
+    this.#pollTimer = this.#timers.timeout(() => void this.#pollOnce(), 300);
   }
 
   async #pollOnce() {
     this.#pollTimer = undefined;
     const going = this.runs.filter((r) => r.state === 'running' && r.asyncDir);
-    if (!going.length || this.#disposed) return;
+    if (!going.length || this.#timers.disposed) return;
     this.#polling = true;
     await Promise.all(
       going.map(async (r) => {
@@ -177,8 +193,10 @@ export class Subagents {
       }),
     );
     this.#polling = false;
-    if (this.#disposed) return;
-    if (this.runs.some((r) => r.state === 'running' && r.asyncDir)) this.#pollTimer = setTimeout(() => void this.#pollOnce(), document.hidden ? POLL_MS * 3 : POLL_MS);
+    if (this.#timers.disposed) return;
+    if (this.runs.some((r) => r.state === 'running' && r.asyncDir)) {
+      this.#pollTimer = this.#timers.timeout(() => void this.#pollOnce(), document.hidden ? POLL_MS * 3 : POLL_MS);
+    }
   }
 
   #ended(run: Run, wait = true) {
@@ -186,23 +204,23 @@ export class Subagents {
     if (!this.fresh.includes(run.toolId)) this.fresh = [...this.fresh, run.toolId];
     if (!run.background) {
       // its result is in its own tool row: the chip goes back there
-      setTimeout(() => this.#handOver(run.toolId, null), FOREGROUND_LINGER_MS);
+      this.#timers.timeout(() => this.#handOver(run.toolId, null), FOREGROUND_LINGER_MS);
       return;
     }
     if (!wait) return;
     this.#awaiting.add(run.toolId);
     this.#tail();
-    setTimeout(() => {
+    this.#timers.timeout(() => {
       if (this.#awaiting.delete(run.toolId)) this.#expire(run.toolId);
     }, NOTICE_WAIT_MS);
   }
 
   /** A background run's notice may only land in the session file: read its tail while one is awaited. */
   #tail() {
-    if (this.#tailTimer || this.#tailing || this.#disposed) return;
+    if (this.#tailTimer || this.#tailing || this.#timers.disposed) return;
     const round = async () => {
       this.#tailTimer = undefined;
-      if (!this.#awaiting.size || this.#disposed) return;
+      if (!this.#awaiting.size || this.#timers.disposed) return;
       const file = this.host.sessionFile();
       if (file) {
         this.#tailing = true;
@@ -221,9 +239,9 @@ export class Subagents {
           this.#tailing = false;
         }
       }
-      if (this.#awaiting.size && !this.#disposed) this.#tailTimer = setTimeout(round, 1500);
+      if (this.#awaiting.size && !this.#timers.disposed) this.#tailTimer = this.#timers.timeout(round, 1500);
     };
-    this.#tailTimer = setTimeout(round, 800);
+    this.#tailTimer = this.#timers.timeout(round, 800);
   }
 
   // ── chips leaving ─────────────────────────────────────────────────────────
@@ -234,34 +252,59 @@ export class Subagents {
       this.dismiss(toolId);
       return;
     }
-    if (key != null) this.hold = [...this.hold, key];
+    if (key != null) {
+      let set = this.#holdRefs.get(key);
+      if (!set) { set = new Set(); this.#holdRefs.set(key, set); }
+      set.add(toolId);
+      if (!this.hold.includes(key)) this.hold = [...this.hold, key];
+    }
     this.handoffs = [...this.handoffs.slice(-30), { n: ++this.#seq, id: toolId, key }];
-    // never leave a notice hidden if nothing plays the flight
-    setTimeout(() => this.landed(toolId, key), 8000);
+    // Outer safety net if the page stalls mid-queue; BgFlight enforces its own per-active-flight timeout.
+    this.#timers.timeout(() => this.landed(toolId, key), 60_000);
   }
 
   /** The flight is over (or will not happen). */
   landed(toolId: string, key: number | null) {
-    if (key != null) this.hold = this.hold.filter((k) => k !== key);
+    if (key != null) {
+      const set = this.#holdRefs.get(key);
+      if (set) {
+        set.delete(toolId);
+        if (set.size === 0) {
+          this.#holdRefs.delete(key);
+          if (this.hold.includes(key)) this.hold = this.hold.filter((k) => k !== key);
+        }
+      } else if (this.hold.includes(key)) {
+        this.hold = this.hold.filter((k) => k !== key);
+      }
+    }
     this.dismiss(toolId);
   }
 
+  /** Flush all hidden landing/hold states (when leaving the chat view or unmounting BgFlight). */
+  flushVisuals() {
+    if (this.landing.length) this.landing = [];
+    if (this.hold.length) {
+      this.#holdRefs.clear();
+      this.hold = [];
+    }
+  }
+
   dismiss(toolId: string) {
-    this.fresh = this.fresh.filter((x) => x !== toolId);
+    if (this.fresh.includes(toolId)) this.fresh = this.fresh.filter((x) => x !== toolId);
   }
 
   #expire(toolId: string) {
     if (!this.fresh.includes(toolId)) return;
-    this.fading = [...this.fading, toolId];
-    setTimeout(() => {
+    if (!this.fading.includes(toolId)) this.fading = [...this.fading, toolId];
+    this.#timers.timeout(() => {
       this.dismiss(toolId);
-      this.fading = this.fading.filter((x) => x !== toolId);
+      if (this.fading.includes(toolId)) this.fading = this.fading.filter((x) => x !== toolId);
     }, 340);
   }
 
   dispose() {
-    this.#disposed = true;
-    clearTimeout(this.#pollTimer);
-    clearTimeout(this.#tailTimer);
+    this.#awaiting.clear();
+    this.#holdRefs.clear();
+    this.#timers.dispose();
   }
 }

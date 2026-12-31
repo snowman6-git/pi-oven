@@ -1,11 +1,18 @@
+<script module lang="ts">
+  import type { UsageStats as UsageStatsData } from '../lib/api';
+  let cachedStats: UsageStatsData | null = null;
+  let cachedAt = 0;
+</script>
+
 <script lang="ts">
   import { tick } from 'svelte';
   import { t } from '../lib/i18n.svelte';
   import { api, type UsageRow, type UsageStats } from '../lib/api';
-  import { providerColor, providerIcon, providerName } from '../lib/limits';
+  import { providerColor, providerName } from '../lib/limits';
   import { compactNumber } from '../lib/util';
   import { reducedMotion, springHeights } from '../lib/unroll';
   import Icon from './Icon.svelte';
+  import UsageProviderCard from './UsageProviderCard.svelte';
 
   // The info tab's "total usage": tokens from every session file on the server, per provider, over a period.
   // Folded to one line by default (total + a small donut); opened, the donut grows into the big one with the
@@ -20,18 +27,32 @@
   const saved = read(KEY);
   let period = $state<Period>(PERIODS.find((p) => p === saved) ?? 'd7');
   let open = $state(read(OPEN_KEY) === '1');
-  let stats = $state<UsageStats | null>(null);
+  let closing = $state(false);
+  let stats = $state<UsageStats | null>(cachedStats);
   let openModels = $state<Record<string, boolean>>({});
   let box = $state<HTMLElement>();
   let busy = false;
+  const dayName = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  let todayKey = $state(dayName(new Date()));
 
   async function load() {
-    try { stats = await api.usageStats(new Date().getTimezoneOffset()); } catch { /* keeps what was there */ }
+    todayKey = dayName(new Date());
+    try {
+      const next = await api.usageStats(new Date().getTimezoneOffset());
+      cachedStats = next;
+      cachedAt = Date.now();
+      stats = next;
+    } catch { /* keeps what was there */ }
   }
-  $effect(() => { void load(); });
+  $effect(() => {
+    if (!cachedStats || Date.now() - cachedAt > 30_000) void load();
+  });
   $effect(() => {
     if (!open) return;
-    const id = setInterval(() => { if (!document.hidden) void load(); }, 60_000);
+    const id = setInterval(() => {
+      todayKey = dayName(new Date());
+      if (!document.hidden) void load();
+    }, 60_000);
     return () => clearInterval(id);
   });
   let wasRunning = false;
@@ -52,10 +73,10 @@
     queueMicrotask(() => (e.currentTarget as HTMLElement).querySelector<HTMLElement>('[aria-checked="true"]')?.focus());
   }
 
-  const dayName = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const total = (r: UsageRow) => r.input + r.output + r.cacheRead + r.cacheWrite;
   /** The days shown: the last N local days, today included, or all of them. */
   const span = $derived.by(() => {
+    void todayKey;
     const n = { today: 1, d7: 7, d30: 30, all: 0 }[period];
     if (!n) return stats?.days ?? [];
     const from = new Date();
@@ -65,6 +86,7 @@
   });
   /** One cell per day: the last 7 or 30 (all time shows the last 30). */
   const cells = $derived.by(() => {
+    void todayKey;
     const n = { today: 1, d7: 7, d30: 30, all: 30 }[period];
     if (n < 2) return null;
     return Array.from({ length: n }, (_, i) => {
@@ -105,20 +127,16 @@
   const anyEver = $derived(!!stats?.days.some((d) => d.rows.length));
   const money = (n: number) => `$${n.toFixed(n < 1 ? 3 : 2)}`;
   const pct = (v: number) => (grand ? Math.round((v / grand) * 100) : 0);
-  const ratio = (r: UsageRow) => {
-    const all = r.input + r.cacheRead + r.cacheWrite;
-    return all ? Math.round((r.cacheRead / all) * 100) : 0;
-  };
-  /** A day's cell: the provider's colour, stronger on a busier day; nothing on a day without use. */
-  const cellBg = (v: number, max: number, color: string) => (v ? `color-mix(in srgb, ${color} ${22 + Math.round((v / max) * 78)}%, var(--paper-sunk))` : '');
 
-  /** The donut's arcs in a 20×20 box, one per provider from the top, a small gap between them. */
+  /** The donut's arcs in a 20×20 box, one per provider from the top, a small gap between them without overlapping tiny slices. */
   function arcs(gapPct: number) {
     let at = 0;
     const gap = cards.length > 1 ? gapPct : 0;
     return cards.map((c) => {
       const share = grand ? (c.total / grand) * 100 : 0;
-      const a = { color: c.color, len: Math.max(0.8, share - gap), off: -at - gap / 2 };
+      const effGap = Math.min(gap, share * 0.45);
+      const len = share > 0 ? Math.max(Math.min(share, 0.8), share - effGap) : 0;
+      const a = { color: c.color, len, off: -at - effGap / 2 };
       at += share;
       return a;
     });
@@ -178,9 +196,10 @@
           await p.big.animate([{ transform: 'none' }, { transform: fromMini(p.mini, p.big) }], { duration: 260, easing: OUT, fill: 'forwards' }).finished.catch(() => {});
           p.big.style.opacity = '0';
         }
-        box.classList.remove('open'); // the arrow turns back and the small donut shows while it folds
+        closing = true; // reactively turns the arrow back and shows the small donut while the box folds
         await box.animate(springHeights(from, p.line.offsetHeight + 2, 280, 6), { duration: 280, easing: 'linear' }).finished.catch(() => {});
         open = false;
+        closing = false;
       }
     } finally {
       busy = false;
@@ -201,7 +220,7 @@
 {#if stats}
   <section>
     <h3>{t('usage.title')}</h3>
-    <div class="fold" class:open bind:this={box}>
+    <div class="fold" class:open={open && !closing} bind:this={box}>
       <button type="button" class="sum" aria-expanded={open} disabled={!open && !anyEver} onclick={toggle}>
         <span class="arr"><Icon name="right" size={12} /></span>
         <span class="lbl">{t('usage.total')} <span class="per">· {t(`usage.${period}`)}</span></span>
@@ -237,45 +256,12 @@
               </p>
             {/if}
             {#each cards as c (c.provider)}
-              {@const icon = providerIcon(c.provider)}
-              {@const max = Math.max(1, ...(cells ?? []).map((d) => c.perDay.get(d) ?? 0))}
-              <div class="prov">
-                <div class="name">
-                  <span class="sw" style:background={c.color}></span>
-                  {#if icon}<Icon name={icon} size={14} />{/if}
-                  <b>{providerName(c.provider)}</b>
-                  <span class="v">{compactNumber(c.total)}</span>
-                </div>
-                <dl>
-                  <dt>{t('usage.requests')}</dt><dd>{c.sum.requests.toLocaleString()}</dd>
-                  <dt>{t('usage.input')}</dt><dd>{c.sum.input.toLocaleString()}</dd>
-                  <dt>{t('usage.cacheRead')}</dt><dd>{c.sum.cacheRead.toLocaleString()}</dd>
-                  <dt>{t('usage.cacheWrite')}</dt><dd>{c.sum.cacheWrite.toLocaleString()}</dd>
-                  <dt>{t('usage.output')}</dt><dd>{c.sum.output.toLocaleString()}</dd>
-                  <dt>{t('usage.cacheRatio')}</dt><dd>{ratio(c.sum)}%</dd>
-                  <dt>{t('usage.apiCostRow')}</dt>
-                  {#if c.sum.cost > 0}<dd>{money(c.sum.cost)}</dd>{:else}<dd class="na">{t('usage.noPrice')}</dd>{/if}
-                </dl>
-                {#if cells}
-                  <div class="cells" class:dense={cells.length > 7} role="img" aria-label={t('usage.perDay')}>
-                    {#each cells as d (d)}
-                      {@const v = c.perDay.get(d) ?? 0}
-                      <i class:on={v > 0} style:background={cellBg(v, max, c.color)} title="{d} · {compactNumber(v)}"></i>
-                    {/each}
-                  </div>
-                  <div class="axis"><span>{t('usage.daysAgo', { n: cells.length - 1 })}</span><span>{t('usage.today')}</span></div>
-                {/if}
-                <button type="button" class="more-btn" aria-expanded={!!openModels[c.provider]} onclick={() => (openModels[c.provider] = !openModels[c.provider])}>
-                  <span class="arr2" class:open={openModels[c.provider]}><Icon name="right" size={12} /></span>{t('usage.models')} {c.models.length}
-                </button>
-                {#if openModels[c.provider]}
-                  <ul class="models">
-                    {#each c.models as m (m.model)}
-                      <li><span class="mono mname" title={m.model}>{m.model}</span><span class="mono">{compactNumber(total(m))} · {m.requests.toLocaleString()}</span></li>
-                    {/each}
-                  </ul>
-                {/if}
-              </div>
+              <UsageProviderCard
+                card={c}
+                {cells}
+                modelsOpen={!!openModels[c.provider]}
+                ontoggleModels={() => (openModels[c.provider] = !openModels[c.provider])}
+              />
             {/each}
           {/if}
         </div>
@@ -316,15 +302,13 @@
       background: var(--paper-sunk);
     }
   }
-  .arr,
-  .arr2 {
+  .arr {
     display: inline-flex;
     flex: none;
     color: var(--ink-3);
     transition: transform 0.16s;
   }
-  .fold.open .arr,
-  .arr2.open {
+  .fold.open .arr {
     transform: rotate(90deg);
   }
   .lbl {
@@ -500,106 +484,8 @@
     vertical-align: 1px;
   }
 
-  .prov {
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid var(--rule);
-    min-width: 0;
-  }
-  .name {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 13px;
-  }
-  .v {
-    margin-left: auto;
-    font-family: var(--font-mono);
-    font-weight: 700;
-    font-size: 12.5px;
-    font-variant-numeric: tabular-nums;
-  }
-  dl {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 3px 12px;
-    margin: 8px 0 0;
-    font-size: 12.5px;
-  }
-  dt {
-    color: var(--ink-2);
-  }
-  dd {
-    margin: 0;
-    text-align: right;
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
-  }
-  dd.na {
-    font-family: inherit;
-    color: var(--ink-3);
-  }
-  /* one small rounded square per day, the provider's colour stronger on a busier day */
-  .cells {
-    display: flex;
-    gap: 3px;
-    margin-top: 10px;
-  }
-  .cells i {
-    flex: 1 1 0;
-    height: 12px;
-    border-radius: 2px;
-    background: var(--paper-sunk);
-    box-shadow: inset 0 0 0 1px var(--rule);
-  }
-  .cells i.on {
-    box-shadow: none;
-  }
-  .cells.dense {
-    gap: 2px;
-  }
-  .cells.dense i {
-    border-radius: 1.5px;
-  }
-  .axis {
-    display: flex;
-    justify-content: space-between;
-    margin-top: 4px;
-    font-size: 10.5px;
-    color: var(--ink-3);
-  }
-  .more-btn {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin-top: 8px;
-    padding: 2px 0;
-    font-size: 12.5px;
-    color: var(--ink-2);
-  }
-  .models {
-    list-style: none;
-    margin: 6px 0 0;
-    padding: 0;
-    display: grid;
-    gap: 4px;
-    font-size: 12px;
-  }
-  .models li {
-    display: flex;
-    justify-content: space-between;
-    gap: 10px;
-    min-width: 0;
-  }
-  .mname {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--ink-2);
-  }
   @media (prefers-reduced-motion: reduce) {
     .arr,
-    .arr2,
     .per,
     .tot {
       transition: none;

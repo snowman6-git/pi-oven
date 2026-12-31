@@ -2,6 +2,7 @@
   // Settings → Theme: what the subagent choices look like, drawn by the real components from made-up runs and agents
   // (nothing is asked of pi or the server). `part`: the runs (chips or tray, whichever is chosen) or the info tab's
   // agents (tree or summary). Shown inert: it is a picture, the controls are the buttons above it.
+  import { onDestroy } from 'svelte';
   import { t } from '../lib/i18n.svelte';
   import { Subagents } from '../lib/subagents.svelte';
   import { settings } from '../lib/settings.svelte';
@@ -39,6 +40,7 @@
   const bg: BgTask[] = [{ id: 'ex-bg', name: 'cargo test', command: 'cargo test', status: 'running', startTime: now - 41_000 }];
   // only what the chips and the tray read
   const chat = { sa, bgChips: bg, bgFading: [], bgLanding: [], bgFocus: null, bgOpen: false, dismissBg() {} } as unknown as Chat;
+  onDestroy(() => sa.dispose());
 
   const agent = (name: string, kind: AgentDef['kind'], o: Partial<AgentDef> = {}): AgentDef => ({ name, kind, tools: 0, edits: false, ...o });
   const agents: AgentDef[] = [
@@ -55,7 +57,7 @@
   <span class="tag">{t('saExample.tag')}</span>
   {#if part === 'runs'}
     <div class="stage">
-      {#if settings.subagentView === 'tray'}<SubagentTray {chat} />{:else}<BgChips {chat} />{/if}
+      {#if settings.subagentView === 'tray'}<SubagentTray {chat} demo />{:else}<BgChips {chat} demo />{/if}
       <div class="box" aria-hidden="true">{t('saExample.box')}</div>
     </div>
   {:else}

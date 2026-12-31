@@ -1,9 +1,11 @@
 <script lang="ts">
   import { t } from '../lib/i18n.svelte';
+  import { locale } from '../lib/i18n';
   import type { Chat } from '../lib/chat.svelte';
   import { app } from '../lib/app.svelte';
   import { S } from '../lib/strings';
   import Icon from './Icon.svelte';
+  import ProgressBar from './ui/ProgressBar.svelte';
   import { compactNumber } from '../lib/util';
   import FilesTab from './FilesTab.svelte';
   import GitTab from './GitTab.svelte';
@@ -51,7 +53,7 @@
 <aside aria-label={S.inspector}>
   <div class="tabs" role="tablist" tabindex="-1" aria-label={t('inspector.sections')} onkeydown={onTabKey}>
     {#each tabs as tb (tb.id)}
-      <button role="tab" type="button" id="itab-{tb.id}" aria-selected={tab === tb.id} aria-controls="ipane" tabindex={tab === tb.id ? 0 : -1} onclick={() => app.setInspectorTab(tb.id)}>
+      <button role="tab" type="button" id="itab-{tb.id}" aria-selected={tab === tb.id} aria-controls={tb.id === 'files' ? 'ipane-files' : 'ipane'} tabindex={tab === tb.id ? 0 : -1} onclick={() => app.setInspectorTab(tb.id)}>
         {t(`inspector.tab.${tb.id}`)}{#if tb.id === 'files' && chat.live.drafts.length}<i class="busy" role="img" aria-label={t('live.busy')}></i>{:else if tb.n}<span class="n">{tb.n}</span>{/if}
       </button>
     {/each}
@@ -62,7 +64,7 @@
   </div>
 
   {#if filesMounted}
-    <div class="pane fill" hidden={tab !== 'files'} role="tabpanel" aria-labelledby="itab-files">
+    <div class="pane fill" id="ipane-files" hidden={tab !== 'files'} role="tabpanel" aria-labelledby="itab-files">
       <FilesTab {chat} />
     </div>
   {/if}
@@ -77,9 +79,7 @@
   <section>
     <h3>{S.context}</h3>
     {#if ctx && pct != null}
-      <div class="meter" role="meter" aria-valuenow={Math.round(pct)} aria-valuemin="0" aria-valuemax="100" aria-label={S.context}>
-        <i class:warm={pct > 75} style="transform:scaleX({Math.min(100, pct) / 100})"></i>
-      </div>
+      <ProgressBar value={pct} label={S.context} level={pct > 75 ? 'warm' : 'accent'} />
       <p class="big">{Math.round(pct)}%</p>
       <p class="sub">{compactNumber(ctx.tokens ?? 0)} / {compactNumber(ctx.contextWindow)} {S.tokens}</p>
     {:else}
@@ -101,9 +101,9 @@
       </button>
       {#if usageOpen}
         <dl>
-          <dt>{t('inspector.tokIn')}</dt><dd>{chat.stats.tokens.input.toLocaleString()}</dd>
-          <dt>{t('inspector.tokOut')}</dt><dd>{chat.stats.tokens.output.toLocaleString()}</dd>
-          <dt>{t('inspector.cacheRead')}</dt><dd>{chat.stats.tokens.cacheRead.toLocaleString()}</dd>
+          <dt>{t('inspector.tokIn')}</dt><dd>{chat.stats.tokens.input.toLocaleString(locale())}</dd>
+          <dt>{t('inspector.tokOut')}</dt><dd>{chat.stats.tokens.output.toLocaleString(locale())}</dd>
+          <dt>{t('inspector.cacheRead')}</dt><dd>{chat.stats.tokens.cacheRead.toLocaleString(locale())}</dd>
           <dt>{S.cost}</dt><dd>${(chat.stats.cost ?? 0).toFixed((chat.stats.cost ?? 0) < 1 ? 3 : 2)}</dd>
           <dt>{t('inspector.reqRes')}</dt><dd>{chat.stats.userMessages} / {chat.stats.assistantMessages}</dd>
           <dt>{t('inspector.toolCalls')}</dt><dd>{chat.stats.toolCalls}</dd>
@@ -146,11 +146,10 @@
   .tabs {
     flex: none;
     overflow-x: auto;
-    scrollbar-width: none;
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 8px 10px 0 14px;
+    padding: calc(8px + env(safe-area-inset-top)) 10px 0 14px;
     border-bottom: 1px solid var(--rule);
   }
   .tabs [role='tab'] {
@@ -184,8 +183,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    scrollbar-width: none;
-    padding: 16px 16px 24px;
+    padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
     display: grid;
     /* one column exactly the panel's width: a long unbroken line (a session file's name) must not widen every card */
     grid-template-columns: minmax(0, 1fr);
@@ -248,23 +246,6 @@
     font-weight: 700;
     color: var(--ink-2);
   }
-  .meter {
-    height: 6px;
-    border-radius: 3px;
-    background: var(--rule);
-    overflow: hidden;
-  }
-  /* full width, scaled: a change moves on the compositor instead of laying the bar out every frame */
-  .meter i {
-    display: block;
-    height: 100%;
-    background: var(--accent);
-    transform-origin: left;
-    transition: transform 0.4s;
-  }
-  .meter i.warm {
-    background: var(--heat);
-  }
   .big {
     margin: 8px 0 0;
     font-size: 30px;
@@ -314,8 +295,5 @@
     overflow-wrap: anywhere;
     max-height: 200px;
     overflow: auto;
-  }
-  .pane::-webkit-scrollbar {
-    display: none;
   }
 </style>

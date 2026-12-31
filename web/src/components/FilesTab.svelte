@@ -43,11 +43,14 @@
 
   const loadAll = () => Promise.all(['', ...expanded].map(load));
 
-  // (reads the saved folders and loads them; only the folder's own key may re-run it, not what it sets)
+  // (reads the saved folders and loads them; only the folder's own key/runtime may re-run it, not what it sets)
+  let mounted = false;
   $effect(() => {
     const key = KEY;
+    void id;
     untrack(() => {
       try { expanded = JSON.parse(localStorage.getItem(key) ?? '[]'); } catch { expanded = []; }
+      mounted = true;
       void loadAll();
     });
   });
@@ -55,14 +58,19 @@
   // pi ran something that writes files, or finished a turn: look again (once, after things settle).
   let timer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
-    chat.filesRev;
+    if (chat.filesRev === 0) return;
     untrack(() => {
       clearTimeout(timer);
       timer = setTimeout(() => void loadAll(), 700);
     });
     return () => clearTimeout(timer);
   });
-  $effect(() => { if (!chat.running) untrack(() => void loadAll()); });
+  let prevRunning = untrack(() => chat.running);
+  $effect(() => {
+    const r = chat.running;
+    if (prevRunning && !r && mounted) untrack(() => void loadAll());
+    prevRunning = r;
+  });
 
   // The folder watch names the folders to read again; together, a few times a second at most.
   let due: Set<string> | null = new Set();
@@ -170,6 +178,7 @@
     walk('', 0);
     return out;
   });
+  const firstItemPath = $derived(rows.find((x) => x.t === 'item')?.path ?? null);
 
   const inTree = (p: string) => !p.startsWith('/') && !p.startsWith('~');
   /** What is going on inside a folder that is folded up. */
@@ -195,6 +204,7 @@
   function grip(e: PointerEvent) {
     const el = e.currentTarget as HTMLElement;
     el.setPointerCapture(e.pointerId);
+    e.preventDefault();
     const move = (m: PointerEvent) => {
       const r = tab!.getBoundingClientRect();
       setFrac((r.bottom - m.clientY) / r.height);
@@ -203,11 +213,13 @@
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', up);
+      el.removeEventListener('lostpointercapture', up);
       setFrac(frac, true);
     };
     el.addEventListener('pointermove', move);
     el.addEventListener('pointerup', up);
     el.addEventListener('pointercancel', up);
+    el.addEventListener('lostpointercapture', up);
   }
   function gripKey(e: KeyboardEvent) {
     const d = e.key === 'ArrowUp' ? 0.04 : e.key === 'ArrowDown' ? -0.04 : 0;
@@ -401,10 +413,10 @@
         {@const mark = chat.live.marks[r.path]}
         {@const sum = r.dir && !r.open ? inside(r.path) : null}
         {@const ch = mark ? chat.live.changes.get(r.path) : undefined}
-        <div class="row" class:run={!!draft} class:new={mark === 'new'} class:mod={mark === 'mod'} class:born={chat.live.fresh[r.path] && mark === 'new'} class:saved={chat.live.fresh[r.path] && mark === 'mod'} class:sel={selected === r.path} class:open-doc={openPaths.has(r.path)} class:active={chat.editors.active === r.path} class:blocked={r.e.blocked}
+        <div class="row" class:run={!!draft} class:new={mark === 'new'} class:mod={mark === 'mod'} class:born={chat.live.fresh[r.path] && mark === 'new'} class:saved={chat.live.fresh[r.path] && mark === 'mod'} class:sel={selected === r.path} class:active={chat.editors.active === r.path} class:blocked={r.e.blocked}
           style="--d:{r.depth}" role="treeitem" aria-selected={selected === r.path} aria-expanded={r.dir ? r.open : undefined}
           use:contextMenu={() => itemsFor(r)}>
-          <button type="button" class="hit" data-path={r.path} tabindex={selected === r.path || (!selected && r.path === rows.find((x) => x.t === 'item')?.['path' as never]) ? 0 : -1}
+          <button type="button" class="hit" data-path={r.path} tabindex={selected === r.path || (!selected && r.path === firstItemPath) ? 0 : -1}
             draggable={!r.dir && !r.e.blocked} ondragstart={(e) => dragStart(e, r.path)} onclick={() => click(r)} ondblclick={() => (!r.dir && !r.e.blocked ? openFile(r.path) : null)}
             title={r.e.blocked ? t('files.blocked') : showcase.tip('files', r.path)}>
             <span class="chev" class:up={r.open} aria-hidden="true">{#if r.dir}<Icon name="right" size={13} />{/if}</span>
@@ -436,7 +448,7 @@
             <span class="chev"></span>
             <span class="ic" aria-hidden="true">{#if r.kind === 'dir'}<Icon name="folder" size={15} />{:else if editing && editing.value}<FileIcon name={editing.value} />{:else}<Icon name="file" size={15} />{/if}</span>
             {#if editing}
-              <input class="name" aria-label={r.kind === 'rename' ? t('files.newName') : r.kind === 'dir' ? t('files.newDirName') : t('files.newFileName')} bind:value={editing.value} use:stem disabled={editing.busy}
+              <input class="name" data-priv="files" aria-label={r.kind === 'rename' ? t('files.newName') : r.kind === 'dir' ? t('files.newDirName') : t('files.newFileName')} bind:value={editing.value} use:stem disabled={editing.busy}
                 placeholder={r.kind === 'dir' ? t('files.dirName') : t('files.fileName')}
                 onkeydown={(e) => { if (e.isComposing) return; if (e.key === 'Enter') { e.preventDefault(); void commit(); } else if (e.key === 'Escape') { e.preventDefault(); editing = null; } }}
                 onblur={() => { if (editing && !editing.busy) { editing.value.trim() ? void commit() : (editing = null); } }} />
@@ -459,7 +471,6 @@
 <style>
   .tab { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
   .bar { flex: none; padding: 14px 16px 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
-  .bar .acts { flex: none; }
   .root { min-width: 0; font-size: 12.5px; font-weight: 650; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .acts { display: flex; flex: none; }
   .sm { width: 28px; height: 28px; }
@@ -511,7 +522,7 @@
   .ic.dot { opacity: 0.6; }
   .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lk { flex: none; color: var(--ink-3); font-size: 11px; }
-  .od { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  .od { flex: none; width: 6px; height: 6px; border-radius: 2px; background: var(--accent); }
   .row.sel .hit { background: color-mix(in srgb, var(--rule) 55%, transparent); color: var(--ink); }
   .row.active .hit { color: var(--ink); font-weight: 620; }
   .row.blocked .hit { opacity: 0.5; cursor: default; }

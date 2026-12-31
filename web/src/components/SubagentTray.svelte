@@ -7,20 +7,24 @@
   import { runClock } from '../lib/util';
   import { showcase } from '../lib/showcase.svelte';
   import type { Chat } from '../lib/chat.svelte';
+  import { flightAnchor } from '../lib/flight.svelte';
   import { runCount, runName, type Run } from '../addons/subagents';
   import Icon from './Icon.svelte';
   import SaSegs from './SaSegs.svelte';
   import SaRun from './SaRun.svelte';
 
-  let { chat }: { chat: Chat } = $props();
+  let { chat, demo = false }: { chat: Chat; demo?: boolean } = $props();
   const sa = $derived(chat.sa);
   const runs = $derived(sa.chips);
 
-  let open = $state(read());
+  let stored = $state(read());
+  let demoOpen = $state(false);
+  const open = $derived(demo ? demoOpen : stored);
   function read() { try { return localStorage.getItem('pi-oven.sa-open') === 'on'; } catch { return false; } }
   function toggle() {
-    open = !open;
-    try { localStorage.setItem('pi-oven.sa-open', open ? 'on' : 'off'); } catch { /* private mode */ }
+    if (demo) { demoOpen = !demoOpen; return; }
+    stored = !stored;
+    try { localStorage.setItem('pi-oven.sa-open', stored ? 'on' : 'off'); } catch { /* private mode */ }
   }
 
   /** The run the folded line follows: the newest one going, else the newest. */
@@ -30,16 +34,16 @@
 
   let now = $state(Date.now());
   $effect(() => {
-    if (!going) return;
+    if (!going || demo) return;
     now = Date.now();
     const t = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(t);
   });
-  const showCall = (r: Run) => showIn(document.querySelector(`[data-tool="${CSS.escape(r.toolId)}"]`));
+  const showCall = (r: Run) => showIn(chat.flight?.get('tool', r.toolId) ?? null);
 </script>
 
 {#if lead}
-  <div class="satray" class:open data-sa-tray role="region" aria-label={tr('sa.title')}>
+  <div class="satray" class:open data-sa-tray use:flightAnchor={{ flight: demo ? undefined : chat.flight, kind: 'sa-tray' }} role="region" aria-label={tr('sa.title')}>
     <button class="bar" type="button" aria-expanded={open} aria-controls="sa-list" onclick={toggle}>
       {#if open}
         <b class="title">{tr('sa.title')}</b>

@@ -109,9 +109,12 @@
 <style>
   .cm {
     position: fixed;
-    z-index: 100;
+    z-index: var(--z-menu);
     min-width: 200px;
     max-width: min(320px, calc(100vw - 16px));
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 5px;
     background: var(--raised);
     border: 1px solid var(--rule);
@@ -178,7 +181,7 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 99;
+    z-index: calc(var(--z-menu) - 1);
     background: var(--scrim);
   }
   /* Touch: a bottom sheet with thumb-sized rows. */
@@ -188,6 +191,9 @@
     top: auto;
     bottom: 0;
     max-width: none;
+    max-height: min(72dvh, calc(100dvh - 48px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
     border-radius: 16px 16px 0 0;
     border-bottom: 0;
     padding: 8px 8px calc(10px + env(safe-area-inset-bottom));

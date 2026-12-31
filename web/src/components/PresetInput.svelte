@@ -55,7 +55,7 @@
     left: 0;
     right: 0;
     top: calc(100% + 4px);
-    z-index: 30;
+    z-index: calc(var(--z-drawer) - 2);
     list-style: none;
     margin: 0;
     padding: 4px;

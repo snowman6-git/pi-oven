@@ -3,8 +3,8 @@
 import type { ImagePart, Usage, WireMessage } from './protocol';
 import type { Speed } from './speed';
 import { textOf } from './util.ts';
-import { t } from './i18n';
-import { noticeFrom, type Notice } from '../addons/subagents';
+import { t } from './i18n.ts';
+import { noticeFrom, type Notice } from '../addons/subagents.ts';
 import { BATON_NOTE, type BatonNote } from './baton.ts';
 import { REST_NOTE, type RestNote } from './rest.ts';
 
@@ -60,7 +60,7 @@ export function blocksFromContent(content: WireMessage['content'], known: Map<st
       out.push({
         type: 'tool', id: p.id, name: p.name, args: p.arguments ?? {},
         status: prev?.status ?? 'pending', output: prev?.output ?? '', details: prev?.details,
-        images: prev?.images, durationMs: prev?.durationMs,
+        images: prev?.images, durationMs: prev?.durationMs, startedAt: prev?.startedAt,
       });
     }
   }
@@ -87,7 +87,15 @@ export function itemsFromMessages(msgs: WireMessage[]): Item[] {
   const tools = new Map<string, ToolBlock>();
   for (const m of msgs) {
     switch (m.role) {
-      case 'user': items.push(userItem(m)); break;
+      case 'user': {
+        const x = taskItemFromXml(textOf(m.content));
+        if (x) {
+          items.push({ kind: 'task', key: nextKey(), id: x.id, name: x.name, command: '', status: x.status, exitCode: undefined, durationMs: undefined, text: x.name, ts: m.timestamp });
+        } else {
+          items.push(userItem(m));
+        }
+        break;
+      }
       case 'assistant': {
         const blocks = blocksFromContent(m.content, tools);
         for (const b of blocks) if (b.type === 'tool') tools.set(b.id, b);

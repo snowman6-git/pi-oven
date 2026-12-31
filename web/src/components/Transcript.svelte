@@ -2,6 +2,7 @@
   import { t } from '../lib/i18n.svelte';
   import { onMount, tick, untrack } from 'svelte';
   import type { Chat } from '../lib/chat.svelte';
+  import { flightAnchor } from '../lib/flight.svelte';
   import { S } from '../lib/strings';
   import { baseName, tildePath } from '../lib/util';
   import { app } from '../lib/app.svelte';
@@ -112,12 +113,16 @@
   // The older part of a long session comes as the reader nears the top. What is put in front pushes the view down by
   // its height, so the view is moved back by as much: what the reader was looking at stays where it was.
   const NEAR_TOP = 900;
+  let olderBackoffUntil = 0;
   async function older() {
-    if (!scroller || !chat.hasOlder || chat.loadingOlder) return;
+    if (!scroller || !chat.hasOlder || chat.loadingOlder || Date.now() < olderBackoffUntil) return;
     const h = scroller.scrollHeight;
+    const prevCount = chat.items.length;
     await chat.loadOlder();
     await tick();
     if (!scroller) return;
+    // Prevent tight reactive retry loops if a network error or empty slice yielded no new items.
+    if (chat.items.length <= prevCount && chat.hasOlder) olderBackoffUntil = Date.now() + 2500;
     scroller.scrollTop += scroller.scrollHeight - h;
     settle();
   }
@@ -208,7 +213,7 @@
   });
 </script>
 
-<div class="scroller" bind:this={scroller} onscroll={onScroll}>
+<div class="scroller" bind:this={scroller} onscroll={onScroll} use:flightAnchor={{ flight: chat.flight, kind: 'scroller' }}>
   <div class="inner" bind:this={inner}>
     {#if !chat.loaded && !chat.loadError}
       <div class="hint"><WaitBubble {chat} text={chat.link === 'open' ? t('transcript.starting') : S.connecting} /></div>
@@ -246,8 +251,6 @@
     flex: 1;
     min-height: 0;
     container: chat / inline-size;
-    /* no scroll bar: it would sit between the text and the edge and push the text off the message box's centre. Wheel, touch and keys all still scroll. */
-    scrollbar-width: none;
     overflow-y: auto;
     overflow-anchor: none;
     padding: 12px 24px 28px;
@@ -314,10 +317,7 @@
     font-size: 13px;
     font-weight: 560;
     box-shadow: var(--shadow);
-    z-index: 3;
-  }
-  .scroller::-webkit-scrollbar {
-    display: none;
+    z-index: var(--z-jump);
   }
   @media (max-width: 720px) {
     .scroller {

@@ -6,6 +6,7 @@
   import { showcase } from '../lib/showcase.svelte';
   import { compactNumber, duration, runClock } from '../lib/util';
   import Icon from './Icon.svelte';
+  import ProgressBar from './ui/ProgressBar.svelte';
 
   let { chat }: { chat: Chat } = $props();
 
@@ -22,7 +23,11 @@
   $effect(() => {
     if (!waitingAt) return;
     now = Date.now();
-    const timer = setInterval(() => (now = Date.now()), 1000);
+    if (now >= waitingAt) return;
+    const timer = setInterval(() => {
+      now = Date.now();
+      if (now >= waitingAt) clearInterval(timer);
+    }, 1000);
     return () => clearInterval(timer);
   });
 
@@ -99,8 +104,8 @@
         {/if}
         {#if goal.tokenBudget && budgetPct != null}
           <div class="brow">
-            <div class="meter" role="meter" aria-valuenow={budgetPct} aria-valuemin="0" aria-valuemax="100" aria-label={tr('goal.budget')}>
-              <i class:warm={budgetPct > 75} style="transform:scaleX({budgetPct / 100})"></i>
+            <div class="meter-wrap">
+              <ProgressBar value={budgetPct} label={tr('goal.budget')} level={budgetPct > 75 ? 'warm' : 'accent'} />
             </div>
             <span class="mono">{compactNumber(goal.tokensUsed)} / {compactNumber(goal.tokenBudget)} ({budgetPct}%)</span>
           </div>
@@ -109,7 +114,7 @@
           <span>{tr('goal.iter', { n: goal.iteration })}</span>
           {#if goal.automaticModelTurns > 0}<span>· {tr('goal.turns', { n: goal.automaticModelTurns })}</span>{/if}
           {#if goal.timeUsedSeconds > 0}<span>· {duration(goal.timeUsedSeconds * 1000)}</span>{/if}
-          {#if !goal.tokenBudget && goal.tokensUsed > 0}<span>· {compactNumber(goal.tokensUsed)} tok</span>{/if}
+          {#if !goal.tokenBudget && goal.tokensUsed > 0}<span>· {tr('goal.tok', { n: compactNumber(goal.tokensUsed) })}</span>{/if}
         </div>
         {#if goal.waiting}
           <p class="note wait" data-priv="chat">
@@ -272,21 +277,9 @@
     font-size: 12px;
     color: var(--ink-3);
   }
-  .meter {
+  .meter-wrap {
     flex: 1;
-    height: 6px;
-    border-radius: 3px;
-    background: var(--rule);
-    overflow: hidden;
-  }
-  .meter i {
-    display: block;
-    height: 100%;
-    background: var(--accent);
-    transform-origin: left;
-  }
-  .meter i.warm {
-    background: var(--heat);
+    min-width: 0;
   }
   .meta {
     display: flex;

@@ -78,5 +78,5 @@ export interface BgTask {
 export interface SessionSummary {
   path: string; id: string; cwd: string; name: string | null; preview: string | null; modified: number; turns: number;
 }
-export interface RuntimeInfo { id: string; cwd: string; sessionPath: string | null; pid: number | null; startedAt: number }
+export interface RuntimeInfo { id: string; cwd: string; sessionPath: string | null; pid: number | null; startedAt: number; wsTicket?: string }
 export interface DirListing { path: string; parent: string | null; entries: { name: string; path: string }[]; isGit: boolean }
