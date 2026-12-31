@@ -53,18 +53,18 @@
   // This page's own text, in the system language (English when there is none for it). The web UI keeps its own choice.
   const TEXT = {
     ko: {
-      intro: '연결할 pi-oven 서버의 주소를 입력하세요. 서버는 따로 실행해 두어야 합니다.',
+      intro: '연결할 pi-oven 서버 주소를 입력해 주세요. 서버는 따로 실행해 두어야 해요.',
       connecting: '연결하는 중', change: '서버 바꾸기', address: '서버 주소', token: '토큰 또는 비밀번호', tokenPh: '토큰 또는 비밀번호 (선택)', connect: '연결', checking: '확인하는 중…',
-      foot: '여기 넣으면 서버 화면에서 다시 묻지 않고, 비워 두면 서버 화면에서 한 번 묻습니다. 주소는 이 PC에만 저장됩니다. 다른 서버로 바꾸려면 앱을 <code>--server 주소</code>로 실행하거나 저장된 <code>server.txt</code>를 지우세요.',
-      footPhone: '여기 넣으면 서버 화면에서 다시 묻지 않고, 비워 두면 서버 화면에서 한 번 묻습니다. 주소는 이 기기에만 저장되고, 서버를 바꾸려면 연결된 뒤 뒤로 가기를 누르세요.',
-      'err.empty': '서버 주소를 입력하세요.', 'err.format': '주소 형식이 올바르지 않습니다. 예: localhost:4141', 'err.scheme': 'http:// 또는 https:// 주소만 쓸 수 있습니다.',
-      'err.unreachable': '서버에 연결하지 못했습니다. 주소와 포트, 서버가 켜져 있는지 확인하세요.',
+      foot: '여기 입력하면 서버 화면에서 다시 묻지 않아요. 비워 두면 서버 화면에서 한 번 물어봐요. 주소는 이 PC에만 저장돼요. 다른 서버로 바꾸려면 앱을 <code>--server 주소</code>로 실행하거나 저장된 <code>server.txt</code>를 지워 주세요.',
+      footPhone: '여기 입력하면 서버 화면에서 다시 묻지 않아요. 비워 두면 서버 화면에서 한 번 물어봐요. 주소는 이 기기에만 저장돼요. 서버를 바꾸려면 설정 → 연결의 서버 바꾸기나 뒤로 가기를 눌러 주세요.',
+      'err.empty': '서버 주소를 입력해 주세요.', 'err.format': '주소 형식이 맞지 않아요. 예: localhost:4141', 'err.scheme': 'http:// 또는 https:// 주소만 쓸 수 있어요.',
+      'err.unreachable': '서버에 연결할 수 없어요. 주소와 포트, 서버가 켜져 있는지 확인해 주세요.',
     },
     en: {
       intro: 'Enter the address of the pi-oven server to connect to. The server has to be running separately.',
       connecting: 'Connecting', change: 'Change server', address: 'Server address', token: 'Token or password', tokenPh: 'Token or password (optional)', connect: 'Connect', checking: 'Checking…',
       foot: 'Fill it in here and the server page will not ask again; leave it empty and the server page asks once. The address is saved on this PC only. To use another server, start the app with <code>--server address</code> or delete the saved <code>server.txt</code>.',
-      footPhone: 'Fill it in here and the server page will not ask again; leave it empty and the server page asks once. The address is saved on this device only; to change the server, press back once connected.',
+      footPhone: 'Fill it in here and the server page will not ask again; leave it empty and the server page asks once. The address is saved on this device only; to change the server, use the back button or Settings → Connection.',
       'err.empty': 'Enter the server address.', 'err.format': 'That is not an address. For example: localhost:4141', 'err.scheme': 'Only http:// or https:// addresses can be used.',
       'err.unreachable': 'Could not connect to the server. Check the address, the port and that the server is running.',
     },
@@ -81,17 +81,19 @@
   for (const el of document.querySelectorAll('[data-t-ph]')) el.placeholder = T(el.dataset.tPh);
   for (const el of document.querySelectorAll('[data-t-aria]')) el.setAttribute('aria-label', T(el.dataset.tAria));
   const invoke = window.__TAURI__.core.invoke;
-  setTimeout(() => $('u').focus(), 300);
+  const isPhone = invoke('auto_connect');
+  setTimeout(() => { if (!$('f').hidden) $('u').focus(); }, 300);
   let cancelled = false;
+  const manual = new URLSearchParams(location.search).get('manual') === '1';
   invoke('get_server').then(async (s) => {
     if (!s) return;
     $('u').value = s.replace(/#token=.*$/, '');
     const tok = s.match(/#token=(.*)$/);
     if (tok) { try { $('t').value = decodeURIComponent(tok[1]); } catch { $('t').value = tok[1]; } }
-    // A phone connects on its own, once per run: the back button brings the form back to change the server.
+    // A phone connects on its own once per launch unless the person explicitly returned via `pi-oven-launcher://back`.
     let first = false;
-    try { first = !sessionStorage.getItem('autoDone'); sessionStorage.setItem('autoDone', '1'); } catch { /* no storage */ }
-    if (first && (await invoke('auto_connect'))) {
+    try { first = !manual && !sessionStorage.getItem('autoDone'); sessionStorage.setItem('autoDone', '1'); } catch { /* no storage */ }
+    if (first && (await isPhone)) {
       show('auto');
       $('autoHost').textContent = $('u').value.replace(/^https?:\/\//, '').replace(/\/$/, '');
       setTimeout(() => { if (!cancelled) $('f').requestSubmit(); }, 500);
@@ -103,7 +105,7 @@
     $('auto').hidden = !auto; $('f').hidden = auto; $('intro').hidden = auto; $('foot').hidden = auto;
   }
   // The footer names the way back to this page, which differs between a phone and a computer.
-  invoke('auto_connect').then((phone) => {
+  isPhone.then((phone) => {
     if (phone) $('foot').textContent = T('footPhone');
   });
   let activeCtl = null;
@@ -127,7 +129,15 @@
     const err = $('e'); err.textContent = '';
     let url = $('u').value.trim();
     if (!url) { err.textContent = T('err.empty'); return; }
-    if (!url.includes('://')) url = 'http://' + url;
+    if (!url.includes('://')) {
+      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(url);
+      if (m && !/^\d+(?:[/?#]|$)/.test(m[2])) {
+        err.textContent = T('err.scheme');
+        resetForm();
+        return;
+      }
+      url = 'http://' + url;
+    }
     let parsed;
     try { parsed = new URL(url); } catch { err.textContent = T('err.format'); resetForm(); return; }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') { err.textContent = T('err.scheme'); resetForm(); return; }

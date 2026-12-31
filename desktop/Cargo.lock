@@ -2474,10 +2474,9 @@ dependencies = [
 
 [[package]]
 name = "pi-oven-desktop"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "open",
- "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
