@@ -57,6 +57,34 @@ pub enum MobileNavAction {
     Deny,
 }
 
+pub fn is_https_upgrade(u: &Url, server: &Url) -> bool {
+    if server.scheme() != "http" || u.scheme() != "https" {
+        return false;
+    }
+    if server.host() != u.host() {
+        return false;
+    }
+    let default_upgrade =
+        server.port_or_known_default() == Some(80) && u.port_or_known_default() == Some(443);
+    default_upgrade || server.port() == u.port()
+}
+
+#[cfg(any(mobile, test))]
+pub fn upgrade_server_to_https(server: &Url) -> Url {
+    let mut upgraded = server.clone();
+    if upgraded.scheme() == "http" {
+        let _ = upgraded.set_scheme("https");
+        if upgraded.port() == Some(80) {
+            let _ = upgraded.set_port(None);
+        }
+    }
+    upgraded
+}
+
+pub fn is_same_server(u: &Url, server: &Url) -> bool {
+    server.origin() == u.origin() || is_https_upgrade(u, server)
+}
+
 #[cfg(any(mobile, test))]
 pub fn classify_mobile_nav(u: &Url, server: Option<&Url>) -> MobileNavAction {
     if u.scheme() == "pi-oven-launcher" {
@@ -75,7 +103,7 @@ pub fn classify_mobile_nav(u: &Url, server: Option<&Url>) -> MobileNavAction {
         return MobileNavAction::Allow;
     }
     if matches!(u.scheme(), "http" | "https") {
-        if server.is_some_and(|s| s.origin() == u.origin()) {
+        if server.is_some_and(|s| is_same_server(u, s)) {
             return MobileNavAction::Allow;
         }
         return MobileNavAction::OpenExternal(u.to_string());
@@ -144,6 +172,33 @@ mod tests {
         assert_eq!(
             classify_mobile_nav(&Url::parse("intent://evil").unwrap(), Some(&server)),
             MobileNavAction::Deny
+        );
+    }
+
+    #[test]
+    fn mobile_nav_allows_same_host_http_to_https_upgrade_and_preserves_fragment() {
+        let http_srv = parse_server("http://pi.aa2.uk/#token=secret123").unwrap();
+        let https_target = Url::parse("https://pi.aa2.uk/").unwrap();
+        assert!(is_https_upgrade(&https_target, &http_srv));
+        assert_eq!(classify_mobile_nav(&https_target, Some(&http_srv)), MobileNavAction::Allow);
+        assert_eq!(
+            upgrade_server_to_https(&http_srv).as_str(),
+            "https://pi.aa2.uk/#token=secret123"
+        );
+        // Different host must still open externally.
+        let other = Url::parse("https://evil.aa2.uk/").unwrap();
+        assert!(!is_https_upgrade(&other, &http_srv));
+        assert_eq!(
+            classify_mobile_nav(&other, Some(&http_srv)),
+            MobileNavAction::OpenExternal("https://evil.aa2.uk/".into())
+        );
+        // HTTPS -> HTTP downgrade is NOT treated as an upgrade.
+        let https_srv = parse_server("https://pi.aa2.uk/").unwrap();
+        let http_down = Url::parse("http://pi.aa2.uk/").unwrap();
+        assert!(!is_https_upgrade(&http_down, &https_srv));
+        assert_eq!(
+            classify_mobile_nav(&http_down, Some(&https_srv)),
+            MobileNavAction::OpenExternal("http://pi.aa2.uk/".into())
         );
     }
 

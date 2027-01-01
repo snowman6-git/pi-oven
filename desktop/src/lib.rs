@@ -16,7 +16,10 @@ use nav::BACK_SCRIPT;
 #[cfg(desktop)]
 use nav::{extract_external_url, is_external_scheme};
 #[cfg(mobile)]
-use nav::{classify_mobile_nav, is_launcher_url, launcher_back_url, MobileNavAction};
+use nav::{
+    classify_mobile_nav, is_https_upgrade, is_launcher_url, launcher_back_url,
+    upgrade_server_to_https, MobileNavAction,
+};
 
 /// A phone starts by connecting to the saved server by itself (the launcher is what you get back with the back button).
 #[tauri::command]
@@ -129,6 +132,15 @@ fn show_launcher(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             let server = PHONE_SERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(ref s) = server {
+                if is_https_upgrade(u, s) {
+                    let upgraded = upgrade_server_to_https(s);
+                    *PHONE_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(upgraded.clone());
+                    let handle = handle.clone();
+                    std::thread::spawn(move || save_server(&handle, &upgraded));
+                    return true;
+                }
+            }
             match classify_mobile_nav(u, server.as_ref()) {
                 MobileNavAction::Allow => true,
                 MobileNavAction::Deny => false,

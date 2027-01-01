@@ -64,7 +64,7 @@ pub fn parse_server(raw: &str) -> Result<Url, String> {
 pub fn merge_saved_fragment(app: &AppHandle, parsed: &mut Url) {
     if parsed.fragment().is_none() {
         if let Some(old) = saved_server(app).and_then(|v| parse_server(&v).ok()) {
-            if old.origin() == parsed.origin() {
+            if crate::nav::is_same_server(parsed, &old) {
                 parsed.set_fragment(old.fragment());
             }
         }

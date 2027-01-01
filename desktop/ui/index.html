@@ -123,12 +123,26 @@
     activeCtl = null;
     resetForm();
   });
+  function looksPublicDomain(raw) {
+    const authority = raw.split(/[/?#]/, 1)[0];
+    // Explicit port (host:4141) or IPv6 literal ([::1]) -> default to http.
+    if (!authority || authority.includes(':')) return false;
+    const host = authority.toLowerCase();
+    if (host === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
+    if (!host.includes('.') || /\.(?:local|lan|home|internal|arpa)$/.test(host)) return false;
+    return true;
+  }
+  async function probeReachable(target, signal) {
+    await fetch(target.replace(/#.*$/, ''), { mode: 'no-cors', signal, cache: 'no-store' });
+  }
   $('f').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     cancelled = false;
     const err = $('e'); err.textContent = '';
-    let url = $('u').value.trim();
+    const rawInput = $('u').value.trim();
+    let url = rawInput;
     if (!url) { err.textContent = T('err.empty'); return; }
+    let tryHttpFallback = false;
     if (!url.includes('://')) {
       const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(url);
       if (m && !/^\d+(?:[/?#]|$)/.test(m[2])) {
@@ -136,22 +150,34 @@
         resetForm();
         return;
       }
-      url = 'http://' + url;
+      if (looksPublicDomain(url)) {
+        url = 'https://' + url;
+        tryHttpFallback = true;
+      } else {
+        url = 'http://' + url;
+      }
     }
     let parsed;
     try { parsed = new URL(url); } catch { err.textContent = T('err.format'); resetForm(); return; }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') { err.textContent = T('err.scheme'); resetForm(); return; }
     const tok = $('t').value.trim();
-    if (tok) url = url.replace(/#.*$/, '') + '#token=' + encodeURIComponent(tok);
+    const withToken = (u) => (tok ? u.replace(/#.*$/, '') + '#token=' + encodeURIComponent(tok) : u);
     $('b').disabled = true; $('b').textContent = T('checking');
     const c = new AbortController();
     activeCtl = c;
     const timer = setTimeout(() => c.abort(), 6000);
     try {
       // Reachability only: an opaque answer is enough to know that something is listening.
-      await fetch(url.replace(/#.*$/, ''), { mode: 'no-cors', signal: c.signal, cache: 'no-store' });
+      // For bare public domains (e.g. pi.aa2.uk), try HTTPS first to avoid HTTP->HTTPS redirects, then fall back to HTTP.
+      try {
+        await probeReachable(url, c.signal);
+      } catch (firstErr) {
+        if (!tryHttpFallback || cancelled || c.signal.aborted) throw firstErr;
+        url = 'http://' + rawInput;
+        await probeReachable(url, c.signal);
+      }
       if (cancelled || activeCtl !== c) return;
-      await invoke('connect', { url });
+      await invoke('connect', { url: withToken(url) });
     } catch (e) {
       if (cancelled) return;
       err.textContent = typeof e === 'string' ? T(e) : T('err.unreachable');
