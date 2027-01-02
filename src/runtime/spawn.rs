@@ -81,9 +81,14 @@ impl Manager {
             }
             cmd.arg("--thinking").arg(t);
         }
-        for ext in [&self.cfg.retry_extension_path, &self.cfg.limits_extension_path, &self.cfg.compact_extension_path]
-            .into_iter()
-            .flatten()
+        for ext in [
+            &self.cfg.retry_extension_path,
+            &self.cfg.limits_extension_path,
+            &self.cfg.compact_extension_path,
+            &self.cfg.agents_extension_path,
+        ]
+        .into_iter()
+        .flatten()
         {
             cmd.arg("--extension").arg(ext);
         }
@@ -94,6 +99,8 @@ impl Manager {
             }
         }
         cmd.env("PI_OVEN_AUTO_COMPACT_FILE", self.services.auto.file());
+        cmd.env(crate::agents_md::FILE_VAR, self.services.agents_md.config_file());
+        cmd.env(crate::agents_md::PATH_VAR, self.services.agents_md.agents_path());
         if let Some(v) = self.services.lens.for_pi() {
             cmd.env(crate::lens::VAR, v);
         }

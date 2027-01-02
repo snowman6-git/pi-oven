@@ -102,6 +102,7 @@
       "server": "연결",
       "about": "정보",
       "auto": "자동 진행",
+      "agents": "지침",
       "accounts": "계정 · 한도"
     },
     "theme": {
@@ -231,6 +232,41 @@
       "name": "1시간 동안 유지",
       "hint": "Claude Code처럼 대화를 1시간 동안 캐시해요. 5분 넘게 쉬었다 돌아와도 대화를 다시 쓰지 않아 구독 한도가 덜 닳아요. 처음 쓸 때는 조금 더 들어요. 새로 여는 세션부터 적용돼요.",
       "fromEnv": "서버를 띄운 환경의 PI_CACHE_RETENTION 값을 따라요."
+    },
+    "agents": {
+      "title": "전역 AGENTS.md",
+      "posTitle": "시스템 프롬프트 위치",
+      "posNote": "전역 AGENTS.md를 시스템 프롬프트의 어느 자리에 둘지 정해요. 프로젝트 폴더 안의 AGENTS.md는 원래 자리에 그대로 남아요.",
+      "pos": {
+        "start": "맨 앞",
+        "startHint": "도구·규칙·스킬보다 먼저, 시스템 프롬프트 맨 앞에 둬요.",
+        "default": "기본 (중간)",
+        "defaultHint": "pi 기본 위치(<project_context>)에 둬요.",
+        "end": "맨 끝",
+        "endHint": "스킬·작업 폴더·확장 지시까지 지난 맨 끝에 둬요. 확장 지시가 길 때 전역 규칙을 더 잘 따르게 해요."
+      },
+      "reinforceCwd": "작업 폴더(<cwd>) 강조",
+      "reinforceCwdHint": "현재 작업 폴더(<cwd>)에 설명을 붙이고 프롬프트 끝쪽으로 옮겨요. 모델이 홈(~)이나 다른 폴더로 벗어나는 일을 줄여 줘요.",
+      "shadowed": "AGENTS.override.md 파일이 있어 pi가 AGENTS.md 대신 그 파일을 먼저 불러와요.",
+      "conflict": "다른 곳에서 AGENTS.md 파일이 바뀌었어요. 디스크 내용을 불러오거나 지금 내용으로 덮어쓸 수 있어요.",
+      "conflictDeleted": "다른 곳에서 AGENTS.md 파일이 삭제됐어요. 디스크 상태를 불러오거나 지금 내용으로 덮어쓸 수 있어요.",
+      "conflictLoad": "디스크 내용 불러오기",
+      "conflictOverwrite": "내 내용으로 덮어쓰기",
+      "stats": "{size} · {lines}줄",
+      "missing": "파일 없음 · 저장하면 새로 만들어요",
+      "placeholder": "모든 세션에 공통으로 적용할 지침을 마크다운으로 적어 주세요.",
+      "save": "저장",
+      "saving": "저장 중…",
+      "revert": "되돌리기",
+      "reload": "다시 불러오기",
+      "unsaved": "저장하지 않은 변경이 있어요",
+      "unsavedTitle": "저장하지 않은 변경이 있어요",
+      "unsavedLeaveBody": "다른 탭으로 이동하면 바꾼 AGENTS.md 내용이 사라져요.",
+      "unsavedCloseBody": "설정을 닫으면 바꾼 AGENTS.md 내용이 사라져요.",
+      "discardLeave": "버리고 이동",
+      "discardClose": "버리고 닫기",
+      "saved": "저장했어요",
+      "restart": "새로 여는 세션부터 적용돼요. 지금 열린 세션에 적용하려면 다시 시작해 주세요."
     },
     "retry": {
       "title": "API 재시도",

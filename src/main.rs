@@ -2,6 +2,7 @@
 mod lang;
 mod about;
 mod accounts;
+mod agents_md;
 mod auto_compact;
 mod pi_settings;
 mod reap;
@@ -124,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
     cfg.retry_extension_path = config::install_retry_extension();
     cfg.limits_extension_path = config::install_limits_extension();
     cfg.compact_extension_path = config::install_compact_extension();
+    cfg.agents_extension_path = config::install_agents_extension();
     let host = cfg.listen_host();
     let cfg = Arc::new(cfg);
     // Off loopback something has to be asked for: with neither given, a token is made up.
@@ -181,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/models/recommended", get(usage::recommended))
         .route("/api/resume", get(resume::get_settings).put(resume::set_settings))
         .route("/api/auto-compact", get(auto_compact::get).put(auto_compact::put))
+        .route("/api/agents-md", get(agents_md::get).put(agents_md::put))
         .route("/api/pi-compaction", get(pi_settings::get).put(pi_settings::set))
         .route("/api/runtimes/{id}/resume", axum::routing::post(resume::act))
         .route("/api/sessions", get(api::sessions).delete(api::delete_session))

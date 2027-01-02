@@ -40,7 +40,7 @@ fn kind_of(method: &Method, path: &str) -> Option<&'static str> {
         "runtimes" => "sessions",
         _ if p.starts_with("runtimes/") && (method == Method::DELETE && p.matches('/').count() == 1 || p.ends_with("/restart")) => "sessions",
         "models/prefs" | "models/config" => "models",
-        "resume" | "auto-compact" | "pi-compaction" | "claude-cache" | "addons/lens" | "limits/poll" | "retry" | "oven/auto" => "settings",
+        "resume" | "auto-compact" | "pi-compaction" | "claude-cache" | "addons/lens" | "limits/poll" | "retry" | "oven/auto" | "agents-md" => "settings",
         "update" | "oven/update" => "updates",
         "login" | "logout" => "auth",
         _ if p.starts_with("auth/sessions/") => "auth",
@@ -126,6 +126,7 @@ mod tests {
         assert_eq!(kind_of(&post, "/api/runtimes/ab12/git/commit"), None);
         assert_eq!(kind_of(&put, "/api/models/prefs"), Some("models"));
         assert_eq!(kind_of(&put, "/api/resume"), Some("settings"));
+        assert_eq!(kind_of(&put, "/api/agents-md"), Some("settings"));
         assert_eq!(kind_of(&post, "/api/fs/mkdir"), None);
         assert_eq!(kind_of(&post, "/api/login"), Some("auth"));
         assert_eq!(kind_of(&del, "/api/auth/sessions/ab12"), Some("auth"));

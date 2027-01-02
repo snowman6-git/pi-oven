@@ -102,6 +102,7 @@
       "server": "Connection",
       "about": "About",
       "auto": "Automation",
+      "agents": "Instructions",
       "accounts": "Accounts & limits"
     },
     "theme": {
@@ -232,6 +233,41 @@
       "name": "Keep for 1 hour",
       "hint": "Caches the conversation for an hour, as Claude Code does. Coming back after more than 5 minutes does not write the whole conversation again, so the plan limit lasts longer. The first write costs a little more. Applies to sessions opened from now on.",
       "fromEnv": "Follows PI_CACHE_RETENTION from the server's environment."
+    },
+    "agents": {
+      "title": "Global AGENTS.md",
+      "posTitle": "Position in system prompt",
+      "posNote": "Choose where the global AGENTS.md sits in the system prompt. Project-level AGENTS.md files stay in their default spot.",
+      "pos": {
+        "start": "Beginning",
+        "startHint": "Placed at the very start of the system prompt, before tools, rules, and skills.",
+        "default": "Default (middle)",
+        "defaultHint": "Kept in pi's default <project_context> slot.",
+        "end": "End",
+        "endHint": "Placed at the very end, after skills, working folder, and extension instructions so global rules stay salient."
+      },
+      "reinforceCwd": "Emphasize working folder (<cwd>)",
+      "reinforceCwdHint": "Labels <cwd> explicitly and moves it near the end of the prompt so models stop drifting to ~ or other folders.",
+      "shadowed": "AGENTS.override.md exists and takes priority over AGENTS.md in pi.",
+      "conflict": "AGENTS.md changed externally. Load the version from disk or overwrite it with yours.",
+      "conflictDeleted": "AGENTS.md was deleted externally. Load the disk state or overwrite it with yours.",
+      "conflictLoad": "Load from disk",
+      "conflictOverwrite": "Overwrite with mine",
+      "stats": "{size} · {lines} lines",
+      "missing": "Not created yet · save to create",
+      "placeholder": "Write instructions in Markdown to apply across every session.",
+      "save": "Save",
+      "saving": "Saving…",
+      "revert": "Revert",
+      "reload": "Reload",
+      "unsaved": "Unsaved changes",
+      "unsavedTitle": "There are unsaved changes",
+      "unsavedLeaveBody": "Switching tabs loses your changes to AGENTS.md.",
+      "unsavedCloseBody": "Closing Settings loses your changes to AGENTS.md.",
+      "discardLeave": "Discard and switch",
+      "discardClose": "Discard and close",
+      "saved": "Saved",
+      "restart": "Applies to new sessions. Restart open sessions to apply it there."
     },
     "retry": {
       "title": "API retries",

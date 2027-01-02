@@ -10,6 +10,7 @@
   import Icon from './Icon.svelte';
   import ModelLevels from './ModelLevels.svelte';
   import ModelManager from './ModelManager.svelte';
+  import SettingsAgentsTab from './settings/SettingsAgentsTab.svelte';
   import SettingsAutoTab from './settings/SettingsAutoTab.svelte';
   import SettingsChatTab from './settings/SettingsChatTab.svelte';
   import SettingsServerTab from './settings/SettingsServerTab.svelte';
@@ -21,7 +22,7 @@
   let panel = $state<HTMLElement>();
 
   // Split into two scopes: this browser (local UI) and the server (shared across devices).
-  type Tab = 'theme' | 'chat' | 'showcase' | 'accounts' | 'auto' | 'models' | 'server' | 'about';
+  type Tab = 'theme' | 'chat' | 'showcase' | 'accounts' | 'auto' | 'agents' | 'models' | 'server' | 'about';
   const GROUPS: { id: 'local' | 'server'; tabs: { id: Tab; icon: IconName }[] }[] = [
     {
       id: 'local',
@@ -36,6 +37,7 @@
       tabs: [
         { id: 'accounts', icon: 'shield' },
         { id: 'auto', icon: 'clock' },
+        { id: 'agents', icon: 'file' },
         { id: 'models', icon: 'code' },
         { id: 'server', icon: 'link' },
         { id: 'about', icon: 'info' },
@@ -63,24 +65,59 @@
   }
 
   let pollOn = $state<boolean | null>(null);
+  let agentsDirty = $state(false);
+  let confirmingLeave = false;
   $effect(() => { void app.rev.settings; if (tab !== 'accounts') return; api.limitsPoll().then((p) => (pollOn = p.enabled)).catch(() => {}); });
   async function setPoll(on: boolean) {
     try { pollOn = (await api.setLimitsPoll(on)).enabled; } catch (e) { app.flash((e as Error).message); }
   }
 
-  function pick(id: Tab) {
+  async function confirmLeaveAgents(kind: 'tab' | 'close'): Promise<boolean> {
+    if (tab !== 'agents' || !agentsDirty) return true;
+    if (confirmingLeave) return false;
+    confirmingLeave = true;
+    try {
+      const ok = await app.ask({
+        title: t('settings.agents.unsavedTitle'),
+        body: t(kind === 'tab' ? 'settings.agents.unsavedLeaveBody' : 'settings.agents.unsavedCloseBody'),
+        confirm: t(kind === 'tab' ? 'settings.agents.discardLeave' : 'settings.agents.discardClose'),
+        danger: true,
+      });
+      if (ok) agentsDirty = false;
+      return ok;
+    } finally {
+      confirmingLeave = false;
+    }
+  }
+
+  async function pick(id: Tab): Promise<boolean> {
+    if (id === tab) return true;
+    if (!(await confirmLeaveAgents('tab'))) return false;
     tab = id;
     try { localStorage.setItem(TAB_KEY, id); } catch { /* private mode */ }
     panel?.scrollTo({ top: 0 });
+    return true;
   }
-  function onTabKey(e: KeyboardEvent) {
+  async function requestClose() {
+    if (!(await confirmLeaveAgents('close'))) return;
+    dlg?.close();
+  }
+  function onModalCancel(e: Event) {
+    if (tab === 'agents' && (agentsDirty || confirmingLeave)) {
+      e.preventDefault();
+      void requestClose();
+    }
+  }
+  async function onTabKey(e: KeyboardEvent) {
     const i = TABS.findIndex((x) => x.id === tab);
     const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
     const next = step ? (i + step + TABS.length) % TABS.length : e.key === 'Home' ? 0 : e.key === 'End' ? TABS.length - 1 : -1;
     if (next < 0) return;
     e.preventDefault();
-    pick(TABS[next].id);
-    queueMicrotask(() => document.getElementById(`st-tab-${TABS[next].id}`)?.focus());
+    const target = TABS[next].id;
+    if (await pick(target)) {
+      queueMicrotask(() => document.getElementById(`st-tab-${target}`)?.focus());
+    }
   }
 
   $effect(() => {
@@ -89,11 +126,11 @@
   });
 </script>
 
-<Modal bind:dialog={dlg} width="760px" height="min(640px, calc(100dvh - 24px))" maxHeight="none" overflow="hidden" fullscreenMobile labelledby="st-title" onclose={() => (app.settingsOpen = false)}>
+<Modal bind:dialog={dlg} width="760px" height="min(640px, calc(100dvh - 24px))" maxHeight="none" overflow="hidden" fullscreenMobile labelledby="st-title" oncancel={onModalCancel} onclose={() => (app.settingsOpen = false)}>
   <div class="box">
     <header>
       <h2 id="st-title">{t('settings.title')}</h2>
-      <button class="btn quiet" type="button" onclick={() => dlg?.close()}>{S.close}</button>
+      <button class="btn quiet" type="button" onclick={() => void requestClose()}>{S.close}</button>
     </header>
 
     <div class="tabs" role="tablist" aria-label={t('settings.tabsLabel')} aria-orientation={app.narrow ? 'horizontal' : 'vertical'}>
@@ -115,6 +152,8 @@
         <SettingsChatTab />
       {:else if tab === 'auto'}
         <SettingsAutoTab />
+      {:else if tab === 'agents'}
+        <SettingsAgentsTab bind:dirty={agentsDirty} />
       {:else if tab === 'accounts'}
         <AccountsSection />
         <section>

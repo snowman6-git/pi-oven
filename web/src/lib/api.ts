@@ -32,6 +32,17 @@ export interface AutoCompactSettings {
   mode: 'default' | 'last_page';
 }
 export interface PiCompaction { keepRecentTokens: number | null; default: number }
+export type AgentsMdPlacement = 'default' | 'start' | 'end';
+export interface AgentsMdView {
+  path: string;
+  exists: boolean;
+  content: string;
+  bytes: number;
+  rev: string;
+  placement: AgentsMdPlacement;
+  reinforceCwd: boolean;
+  shadowedBy: string | null;
+}
 
 /** One saved login per server: switching to another address must not send it this one's token. The page's own
     server keeps the plain key, so a login saved before this still works. */
@@ -291,6 +302,9 @@ export const api = {
   setClaudeCache: (enabled: boolean) => call<{ enabled: boolean; fromEnv: boolean }>('/api/claude-cache', { method: 'PUT', body: JSON.stringify({ enabled }) }),
   autoCompact: () => call<AutoCompactSettings>('/api/auto-compact'),
   setAutoCompact: (s: AutoCompactSettings) => call<AutoCompactSettings>('/api/auto-compact', { method: 'PUT', body: JSON.stringify(s) }),
+  agentsMd: () => call<AgentsMdView>('/api/agents-md'),
+  setAgentsMd: (patch: { content?: string; rev?: string; overwrite?: boolean; placement?: AgentsMdPlacement; reinforceCwd?: boolean }) =>
+    call<AgentsMdView>('/api/agents-md', { method: 'PUT', body: JSON.stringify(patch) }),
   piCompaction: () => call<PiCompaction>('/api/pi-compaction'),
   setPiCompaction: (keepRecentTokens: number) => call<PiCompaction>('/api/pi-compaction', { method: 'PUT', body: JSON.stringify({ keepRecentTokens }) }),
   resumeSettings: () => call<ResumeSettings>('/api/resume'),

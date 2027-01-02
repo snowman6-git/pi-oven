@@ -84,6 +84,9 @@ pub struct Config {
 
     #[arg(skip)]
     pub compact_extension_path: Option<PathBuf>,
+
+    #[arg(skip)]
+    pub agents_extension_path: Option<PathBuf>,
 }
 
 /// The command line in the terminal's language: Korean help on a Korean locale, English otherwise.
@@ -199,6 +202,7 @@ const PERMISSION_EXT: &str = include_str!("../ext/oven-permission.ts");
 const RETRY_EXT: &str = include_str!("../ext/oven-retry.ts");
 const LIMITS_EXT: &str = include_str!("../ext/oven-limits.ts");
 const COMPACT_EXT: &str = include_str!("../ext/oven-compact.ts");
+const AGENTS_EXT: &str = include_str!("../ext/oven-agents.ts");
 
 pub fn install_extension() -> Option<PathBuf> {
     install("oven-permission.ts", PERMISSION_EXT)
@@ -214,6 +218,10 @@ pub fn install_compact_extension() -> Option<PathBuf> {
 
 pub fn install_limits_extension() -> Option<PathBuf> {
     install("oven-limits.ts", LIMITS_EXT)
+}
+
+pub fn install_agents_extension() -> Option<PathBuf> {
+    install("oven-agents.ts", AGENTS_EXT)
 }
 
 /// pi-oven's own cache folder (`$XDG_CACHE_HOME/pi-oven`, else `~/.cache/pi-oven`).

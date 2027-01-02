@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::{
     accounts::Accounts,
+    agents_md::AgentsMd,
     auto_compact::AutoCompact,
     cache_ttl::CacheTtl,
     config::{cache_dir, Config},
@@ -27,6 +28,7 @@ pub struct Services {
     pub prefs: Arc<ModelPrefs>,
     pub accounts: Arc<Accounts>,
     pub auto: Arc<AutoCompact>,
+    pub agents_md: AgentsMd,
 }
 
 impl Services {
@@ -46,6 +48,7 @@ impl Services {
             prefs: Default::default(),
             accounts: Default::default(),
             auto: Default::default(),
+            agents_md: Default::default(),
         })
     }
 }
